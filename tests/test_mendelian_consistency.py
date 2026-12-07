@@ -19,12 +19,12 @@ from pathlib import Path
 import pytest
 import vcfpy
 
+from svirlpool.analysis import mendelian_consistency as mc
 from svirlpool.analysis.barplot_mendelian_consistency import (
     create_plot,
     create_table,
     select_stratum,
 )
-from svirlpool.analysis import mendelian_consistency as mc
 from svirlpool.analysis.mendelian_consistency import (
     _STACK_ORDER,
     _STATUS_HATCH,
@@ -694,7 +694,7 @@ class TestDaughtersX:
 
 class TestY:
     def test_a_sons_y_comes_from_his_father(self, tmp_path):
-        on_y = dict(sex=mc.SEX_MALE, chrom="chrY", pos=NON_PAR_Y)
+        on_y = {"sex": mc.SEX_MALE, "chrom": "chrY", "pos": NON_PAR_Y}
         assert (
             sex_status(tmp_path, "1", "1", "0/0", **on_y)
             is GTInheritanceStatus.consistent
