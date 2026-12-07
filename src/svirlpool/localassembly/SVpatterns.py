@@ -14,7 +14,7 @@ import numpy as np
 from Bio.Seq import Seq  # type: ignore
 from intervaltree import Interval  # type: ignore
 
-from ..util.util import complexity_local_track, exponential_weight
+from ..util.util import complexity_local_track
 from .consensus_class import Consensus
 from .SVprimitives import SVprimitive
 
@@ -28,9 +28,6 @@ class SVpattern(ABC):
     """Base class for all SV-specific patterns."""
 
     SVprimitives: list[SVprimitive]
-    size_distortions: dict[str, float] | None = (
-        None  # is set after filtering by similar regions on the consensus sequence
-    )
 
     def __attrs_post_init__(self):
         if not self.SVprimitives or len(self.SVprimitives) == 0:
@@ -129,6 +126,15 @@ class SVpattern(ABC):
         return merged_intervals
 
     def get_supporting_reads(self) -> list[str]:
+        """Return the de-duplicated supporting readnames in canonical (sorted) order.
+
+        The order is deliberately sorted rather than arbitrary: ``list(set(...))``
+        would make it depend on the process-local string hash seed, so two runs
+        on identical input could produce different output and could not be
+        regression-diffed. No caller depends on the position of any particular
+        element - every consumer either takes ``len(...)`` or folds the result
+        into a set.
+        """
         start = [
             readname
             for svp in self.SVprimitives
@@ -146,8 +152,8 @@ class SVpattern(ABC):
                 + str(self)
             )
         if not end:
-            return list(set(start))
-        return list(set(start + end))
+            return sorted(set(start))
+        return sorted(set(start + end))
 
     # def get_total_coverage(self) -> int:
     #     return max([svp.get_total_coverage() for svp in self.SVprimitives])
@@ -1541,72 +1547,6 @@ def break_up_CPX(
         )
 
     return result
-
-
-def distortions_by_svPattern(
-    svPattern: SVpatternType,
-    consensus: Consensus,
-    distance_scale: float,
-    falloff: float,
-) -> dict[str, float]:
-    r"""Return distortion magnitudes weighted by their distance to the SV pattern.
-
-    The weighting uses exponential decay and returns weighted means per read name."""
-
-    supporting_reads = svPattern.get_supporting_reads()
-    result = dict.fromkeys(supporting_reads, 0.0)
-    distortions = [
-        d
-        for d in consensus.get_consensus_distortions()
-        if d.readname in supporting_reads
-    ]
-    if not distortions:
-        log.debug(
-            f"No distortions found for consensus {consensus.ID}. Returning trivial result for {len(supporting_reads)} reads."
-        )
-    if len(distortions) == 0:
-        return result
-
-    # Calculate SV pattern boundaries
-    sv_start = svPattern.SVprimitives[0].ref_start
-    sv_end = svPattern.SVprimitives[-1].ref_end
-
-    # Group distortions by read name
-    distortions_by_read: dict[str, list[tuple[float, float]]] = {}
-    for distortion in distortions:
-        distance = min(
-            abs(distortion.position - sv_start), abs(distortion.position - sv_end)
-        )
-        weight = exponential_weight(
-            distance=distance, scale=distance_scale, falloff=falloff
-        )
-
-        if distortion.readname not in distortions_by_read:
-            distortions_by_read[distortion.readname] = []
-        distortions_by_read[distortion.readname].append((distortion.size, weight))
-
-    # Calculate weighted mean for each read
-    weighted_means: dict[str, float] = dict.fromkeys(
-        svPattern.get_supporting_reads(), 0.0
-    )
-    for readname, size_weight_pairs in distortions_by_read.items():
-        total_weighted_size = sum(size * weight for size, weight in size_weight_pairs)
-        total_weight = sum(weight for _, weight in size_weight_pairs)
-
-        if total_weight > 0:
-            weighted_means[readname] = total_weighted_size / total_weight
-        else:
-            weighted_means[readname] = 0.0
-
-    return weighted_means
-
-
-# def build_size_population_by_svPattern(
-#         base_size: int,
-#         svPattern: SVpatternType) -> list[int]:
-#     if not svPattern.size_distortions:
-#         raise ValueError("SVpattern has no size distortions defined.")
-#     return [base_size + value for value in svPattern.size_distortions.values()]
 
 
 # ======== CATTRS CONFIGURATION FOR SERIALIZATION ======== #

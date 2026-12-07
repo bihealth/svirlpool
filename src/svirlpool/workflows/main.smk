@@ -74,12 +74,33 @@ filter_absolute=config["filter_absolute"]
 filter_normalized=config["filter_normalized"]
 min_cr_size=config["min_cr_size"]
 cr_merge_buffer=config["cr_merge_buffer"]
+cutoff_median_readcount_per_region=config.get("cutoff_median_readcount_per_region", 6.0)
+min_signal_support = config.get("min_signal_support", 0)
+satellite_depth_factor = config.get("satellite_depth_factor", 0.0)
 
 # consensus
 lamassemble_mat = config.get("lamassemble_mat", None)
-consensus_method = config.get("consensus_method", "lamassemble")
+consensus_method = config.get("consensus_method", "lamassemble-onestrand")
 max_padding_size = config.get("max_padding_size", 100000)
-max_consensus_copy_number = config.get("max_consensus_copy_number", 4)
+# allele separation by read phasing (see localassembly/read_phasing.py)
+phasing_flank = config.get("phasing_flank", 10000)
+# phasing sites: reference-alignment SNVs first, all-vs-all when they do not
+# give a clean 2-allele split (tiered); or always ava / always reference
+phasing_sites = config.get("phasing_sites", "tiered")
+assembly_max_reads = config.get("assembly_max_reads", 30)
+heavy_container_bp = config.get("heavy_container_bp", 0)
+# seconds of wall clock after which a container is dropped (0: no limit, the
+# default; see svirlpool run --help)
+container_time_limit = config.get("container_time_limit", 0)
+# bp of reads in one assembly above which a container is dropped (0: no limit);
+# the same on every machine, unlike the time limit (see svirlpool run --help)
+max_assembly_bp = config.get("max_assembly_bp", 0)
+# LAST -m values of lamassemble, tried in turn while reads stay unlinked
+lamassemble_max_initial_matches = config.get("lamassemble_max_initial_matches", "10,50")
+# base directory of the consensus processes' temporary files (None: $TMPDIR)
+consensus_tmp_dir = config.get("consensus_tmp_dir") or ""
+# k = this x the median depth: reads per crowded CR (0: all reads; default 3)
+read_selection_factor = config.get("read_selection_factor", 3)
 
 # min mapq
 min_mapq        = config["min_mapq"]
@@ -92,17 +113,12 @@ cn_dispersion   = config.get("cn_dispersion", 0.1)  # Default to 0.1 if not prov
 # logging
 log_level       = config.get("log_level", "INFO")
 
-# consensus alignments to proto svs parameters
-merge_horizontally = config["cores_per_consensus"]
-
 # svs to vcf parameters
-min_alt_reads   = config["min_alt_reads"]
 #min_alt_fraction= config["min_alt_fraction"]
 single_evidence_gt = config.get("single_evidence_gt", False)
 
 # vcf to bed parameters
 min_sv_size     = config["min_sv_size"]
-cores_per_consensus = config["cores_per_consensus"]
 #avg_doc = config["coverage"]
 #doc_per_haplotype = avg_doc / 2.0
 
@@ -129,30 +145,29 @@ wildcard_constraints:
 ref_name = Path(reference).stem
 
 
-def get_crIDs(wildcards):
-    checkpoint_output = checkpoints.candidate_regions_crs_to_containers.get(**wildcards).output[0]
-    path_crIDs = 'crIDs.txt'
-    crIDs = [int(line.strip()) for line in open(path_crIDs)]
-    return [f"consensus/{str(int(crID / N_files_per_dir))}/consensus.{crID}.txt" for crID in crIDs]
-
-_CONSENSUS_THREADS  = [1, 2, 4, 12]
-_CONSENSUS_MEM_MB   = [512, 1024, 2048, 4096]
-_CONSENSUS_RUNTIME  = ["20s", "1m", "3m", "10m"]
-_CONSENSUS_TIMEOUTS = [20, 60, 60, 120]  # in seconds
-
-def get_consensus_threads(wildcards, attempt):
-    return _CONSENSUS_THREADS[min(attempt - 1, len(_CONSENSUS_THREADS) - 1)]
+# Consensus batches. Each container is processed at the first level of
+# consensus_escalation (THREADS:SECONDS of every all-vs-all alignment and
+# assembly); a container in which a tool timed out is processed again at the
+# next level, up to the last one (the hard ceiling), inside its batch. Threads
+# are capped at the cores given to snakemake. The job reserves one core:
+# escalations are rare and short, so they briefly oversubscribe instead of
+# keeping cores idle for the whole batch.
+# Memory cannot be handed to a running process, it is the job's reservation: a
+# job that fails (e.g. killed for memory or runtime) is retried by snakemake
+# with double the memory and runtime, up to consensus_max_mem_mb.
+consensus_escalation = config.get("consensus_escalation", "1:20,4:60,12:120")
+# assemblies of more bp than the i-th value start at escalation level i + 2
+consensus_escalation_bp = config.get("consensus_escalation_bp", "100000,300000")
+consensus_max_mem_mb = config.get("consensus_max_mem_mb", 16384)
+_CONSENSUS_MEM_MB = [2048]
+while _CONSENSUS_MEM_MB[-1] * 2 <= consensus_max_mem_mb:
+    _CONSENSUS_MEM_MB.append(_CONSENSUS_MEM_MB[-1] * 2)
 
 def get_consensus_mem_mb(wildcards, attempt):
     return _CONSENSUS_MEM_MB[min(attempt - 1, len(_CONSENSUS_MEM_MB) - 1)]
 
 def get_consensus_runtime(wildcards, attempt):
-    return _CONSENSUS_RUNTIME[min(attempt - 1, len(_CONSENSUS_RUNTIME) - 1)]
-
-def get_consensus_timeout(wildcards, attempt):
-    if attempt > len(_CONSENSUS_THREADS):
-        return 1
-    return _CONSENSUS_TIMEOUTS[min(attempt - 1, len(_CONSENSUS_TIMEOUTS) - 1)]
+    return 60 * 2 ** (attempt - 1)  # minutes
 
 # def get_coverage(wildcards):
 #     with open("coverage.txt", "r") as f:
@@ -183,6 +198,7 @@ rule signalprocessing_alignments_to_rafs:
         index="rafs.tsv.gz.tbi",
     params:
         samplename=samplename,
+        reference=reference,
         min_signal_size=6,
         min_bnd_size=300,
         min_segment_size=250,
@@ -205,6 +221,7 @@ rule signalprocessing_alignments_to_rafs:
         -a {input.alignments} \
         -s {params.samplename} \
         -r {input.regions} \
+        --reference {params.reference} \
         -o {output.file} \
         --max-coverage {params.max_coverage_per_region} \
         --min-signal-size {params.min_signal_size} \
@@ -349,7 +366,6 @@ rule signalprocessing_generate_copynumber_tracks:
         bed="copy_number_tracks.bed.gz",
         tbi="copy_number_tracks.bed.gz.tbi",
         db="copy_number_tracks.db",
-        plot="QC/copy_number_tracks.png"
     params:
         bed_uncompressed="copy_number_tracks.bed",
         regions=regions,
@@ -375,10 +391,36 @@ rule signalprocessing_generate_copynumber_tracks:
         --output-bed {params.bed_uncompressed} \
         --output-db {output.db} \
         --threads {threads} \
-        --plot-output {output.plot} \
         --reference-fai {params.reference_fai} \
         --regions {params.regions} \
         --dispersion {params.dispersion} \
+        --log-level {params.log_level} 2>&1 | tee -a {log}"""
+
+
+# Its own rule (not an output of the tracks rule): a missing plot then only
+# redraws the plot, instead of rewriting the tracks and everything after them.
+rule QC_copy_number_tracks:
+    input:
+        db="copy_number_tracks.db"
+    output:
+        plot="QC/copy_number_tracks.png"
+    params:
+        reference_fai=reference + ".fai",
+        log_level=log_level
+    threads: 1
+    resources:
+        mem_mb=4*1024,
+        runtime=20
+    log:
+        "logs/QC_copy_number_tracks.log"
+    conda:
+        "envs/svirlpool.yml"
+    shell:
+        """set -xeo pipefail
+        python3 -u -m svirlpool.signalprocessing.plot_copynumber_tracks \
+        --db {input.db} \
+        --reference-fai {params.reference_fai} \
+        --output {output.plot} \
         --log-level {params.log_level} 2>&1 | tee -a {log}"""
 
 
@@ -511,6 +553,9 @@ rule candidate_regions_signalstrength_to_crs:
         filter_absolute=filter_absolute,
         filter_normalized=filter_normalized,
         min_cr_size=min_cr_size,
+        cutoff_median_readcount_per_region=cutoff_median_readcount_per_region,
+        min_signal_support=min_signal_support,
+        satellite_depth_factor=satellite_depth_factor,
         bedgraph='QC/crs',
         buffer=cr_merge_buffer,
         dropped='crs.dropped.tsv.gz',
@@ -540,6 +585,9 @@ rule candidate_regions_signalstrength_to_crs:
         --filter-absolute {params.filter_absolute} \
         --filter-normalized {params.filter_normalized} \
         --min-cr-size {params.min_cr_size} \
+        --cutoff-median-readcount-per-region {params.cutoff_median_readcount_per_region} \
+        --min-signal-support {params.min_signal_support} \
+        --satellite-depth-factor {params.satellite_depth_factor} \
         --log-level {params.log_level} 2>&1 | tee -a {log}"""
 
 rule candidate_regions_QC_crs_to_bed:
@@ -645,12 +693,32 @@ def get_batch_outputs(wildcards):
 # # CONSENSUS
 # # -----------------------------------------------------------------------------
 
+# the median depth for --read-selection-factor (only built when it is on, so
+# workdirs of earlier runs are not invalidated)
+rule consensus_median_depth:
+    input:
+        containers='crs_containers.db'
+    output:
+        depth='consensus_median_depth.txt'
+    threads: 1
+    resources:
+        mem_mb=4*1024,
+        runtime=20
+    conda:
+        "envs/svirlpool.yml"
+    log:
+        "logs/consensus_median_depth.log"
+    shell:
+        """python3 -u -m svirlpool.candidateregions.container_depth \
+        -i {input.containers} -o {output.depth} 2>&1 | tee -a {log}"""
+
+
 # # assemble the cut reads (one job per batch of adjacent containers)
 rule consensus_consensus:
     input:
         containers='crs_containers.db',
         batches='consensus_batches.tsv',
-        copynumbertracks='copy_number_tracks.bed.gz',
+        depth=['consensus_median_depth.txt'] if read_selection_factor > 0 else [],
     output:
         container="consensus/{batchdir}/consensus.batch_{batch_id}.jsonl",
     log:
@@ -664,16 +732,31 @@ rule consensus_consensus:
         log_level=log_level,
         consensus_method=consensus_method,
         max_padding_size=max_padding_size,
-        max_consensus_copy_number=max_consensus_copy_number,
-    threads:
-        get_consensus_threads
+        phasing_flank=phasing_flank,
+        phasing_sites=phasing_sites,
+        assembly_max_reads=assembly_max_reads,
+        heavy_container_bp=heavy_container_bp,
+        container_time_limit=container_time_limit,
+        max_assembly_bp=max_assembly_bp,
+        lamassemble_max_initial_matches=lamassemble_max_initial_matches,
+        tmp_dir_arg=f"--tmp-dir {consensus_tmp_dir}" if consensus_tmp_dir else "",
+        # always passed: without it the consensus CLI applies its own default
+        # (2), so a 0 here would not switch the read selection off
+        read_selection_arg=(
+            f"--read-selection-factor {read_selection_factor}"
+            + (" --median-depth-file consensus_median_depth.txt"
+               if read_selection_factor > 0 else "")
+        ),
+        max_threads=cores,
+        escalation=consensus_escalation,
+        escalation_bp=consensus_escalation_bp,
+    threads: 1
+    retries: len(_CONSENSUS_MEM_MB) - 1
     conda:
         "envs/svirlpool.yml"
     resources:
         mem_mb=get_consensus_mem_mb,
         runtime=get_consensus_runtime,
-        _attempt=lambda wildcards, attempt: attempt,
-        timeout=get_consensus_timeout
     benchmark:
         "benchmarks/consensus/consensus.batch_{batch_id}.{batchdir}.txt"
     shell:
@@ -689,7 +772,6 @@ rule consensus_consensus:
         """set -xeo pipefail
         python3 -u -m svirlpool.localassembly.consensus \
         -s {params.samplename} \
-        -cn {input.copynumbertracks} \
         {params.lamassemble_mat_arg} \
         --consensus-method {params.consensus_method} \
         --reference {params.reference} \
@@ -698,13 +780,20 @@ rule consensus_consensus:
         --batch-id {wildcards.batch_id} \
         -a {params.alignments} \
         --max-padding-size {params.max_padding_size} \
-        --max-copy-number {params.max_consensus_copy_number} \
+        --phasing-flank {params.phasing_flank} \
+        --phasing-sites {params.phasing_sites} \
+        --assembly-max-reads {params.assembly_max_reads} \
+        --heavy-container-bp {params.heavy_container_bp} \
+        --container-time-limit {params.container_time_limit} {params.read_selection_arg} \
+        --max-assembly-bp {params.max_assembly_bp} \
+        --lamassemble-max-initial-matches {params.lamassemble_max_initial_matches} {params.tmp_dir_arg} \
         -o {output.container} \
-        -t {threads} \
+        -t {params.max_threads} \
+        --escalation {params.escalation} \
+        --escalation-bp {params.escalation_bp} \
         --logfile {log.algorithm} \
         --diag-logfile {log.diag} \
-        --log-level {params.log_level} \
-        --timeout {resources.timeout} 2>&1 | tee -a {log.diag}"""
+        --log-level {params.log_level} 2>&1 | tee -a {log.diag}"""
         # --verbose"""
 
 

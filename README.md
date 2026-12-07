@@ -179,3 +179,10 @@ For contributors or users running from source via `pixi`:
 * **Format Code:** `make fix`
 * **Lint & Tests:** `make check` or `make test`
 * **Full Suite:** `make fix check test`
+
+### Releasing
+
+1. Set the version in `pyproject.toml` and `src/svirlpool/version.py`, add a section to `CHANGELOG.md`, and merge to `main`.
+2. Tag the merge commit and publish the release:
+   `git tag -a vX.Y.Z -m "Svirlpool X.Y.Z" && git push origin vX.Y.Z && gh release create vX.Y.Z --verify-tag --notes-file <changelog section>`
+3. The tag push builds `ghcr.io/bihealth/svirlpool:vX.Y.Z` (and `:latest`); for Apptainer: `apptainer build svirlpool_X.Y.Z.sif docker://ghcr.io/bihealth/svirlpool:vX.Y.Z`.

@@ -7,64 +7,182 @@ This module contains the vertical merging logic:
 """
 
 import logging
+import math
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 
+import attrs
 import numpy as np
 from intervaltree import IntervalTree
 from tqdm import tqdm
 
 from ..localassembly import SVpatterns
 from ..util.datastructures import UnionFind
-from ..util.util import kmer_similarity_of_groups, lerp
+from ..util.util import kmer_similarity_of_groups
+from . import merge_audit
 from .SVcomposite import SVcomposite
 from .svcomposite_utils import (
     _crIDs_from_svcomposite,
     _regions_str_from_svcomposite,
     _svcomposite_log_id,
     _svcomposite_short_id,
-    cohens_d,
 )
 
 log = logging.getLogger(__name__)
 
 
-def sizetolerance_from_SVcomposite(a: SVcomposite) -> float:
-    # if a is sv type insertion or inversion, get inserted complexity tracks
-    mean_complexity: float = 1.0
-    if issubclass(a.sv_type, SVpatterns.SVpatternInsertion) or issubclass(
-        a.sv_type, SVpatterns.SVpatternInversion
-    ):
-        complexities: list[np.ndarray] = a.get_inserted_complexity_tracks()
-        if (
-            complexities is None
-            or len(complexities) == 0
-            or sum((np.sum(s) for s in complexities)) == 0
-        ):
-            mean_complexity = 0.0
-        else:
-            mean_complexity = float(
-                np.average(
-                    [np.mean(c) for c in complexities],
-                    weights=[len(c) for c in complexities],
-                )
+#: The vertical merge's size test. Two sizes are similar when
+#:
+#:     |size_a - size_b| <= fraction * max(|size_a|, |size_b|)
+#:
+#: with `fraction` the caller's tolerance
+#: (--apriori-size-difference-fraction-tolerance, or SIBLING_SIZE_TOLERANCE for
+#: two haplotypes of one sample). Nothing else enters the size decision.
+#:
+#: Settled by the svp_merging size study (2026-09-29/30): the reference (min,
+#: max or harmonic mean) only reparametrises one ratio test max/min <= R, and
+#: an absolute floor under the bound (3-20 bp) lowered precision at every
+#: setting. Removed earlier: a sequence-complexity allowance, which rejected
+#: identical sizes and was unbounded, and a "noise" gate on per-read
+#: distortion populations, which never improved the trio benchmark.
+
+
+def size_tolerance(size_a: float, size_b: float, fraction: float) -> float:
+    """The largest |size_a - size_b| at which the two sizes still count as similar."""
+    return fraction * max(abs(size_a), abs(size_b))
+
+
+def sizes_similar(size_a: float, size_b: float, fraction: float) -> bool:
+    """Whether two SV sizes agree within `fraction` of the larger one."""
+    return abs(abs(size_a) - abs(size_b)) <= size_tolerance(size_a, size_b, fraction)
+
+
+def _similar_size_detail(
+    a: SVcomposite,
+    b: SVcomposite,
+    apriori_size_difference_fraction_tolerance: float,
+) -> dict:
+    """The size test of the vertical merge, with its inputs for --merge-audit.
+
+    Keys: similar, size_tolerance (bp).
+    """
+    size_a = a.get_size()
+    size_b = b.get_size()
+    tolerance = size_tolerance(
+        size_a, size_b, apriori_size_difference_fraction_tolerance
+    )
+    return {
+        "similar": abs(abs(size_a) - abs(size_b)) <= tolerance,
+        "size_tolerance": tolerance,
+    }
+
+
+def _similar_size(
+    a: SVcomposite,
+    b: SVcomposite,
+    apriori_size_difference_fraction_tolerance: float,
+) -> bool:
+    """Whether the sizes of two SVcomposites are similar (see `size_tolerance`)."""
+    return _similar_size_detail(a, b, apriori_size_difference_fraction_tolerance)[
+        "similar"
+    ]
+
+
+#: Experimental, set once from the CLI before any worker process is forked.
+#: When on (the default), vertical merging treats the consensus assemblies of one sample and
+#: candidate region as the haplotypes they are: two patterns of the SAME assembly
+#: are distinct events and never merge; two patterns of SIBLING assemblies (same
+#: sample, same crID, different consensus) are two haplotypes' alleles and merge
+#: only if their sizes agree within SIBLING_SIZE_TOLERANCE (see `size_tolerance`).
+HAPLOTYPE_AWARE_MERGE: bool = True
+SIBLING_SIZE_TOLERANCE: float = 0.1
+
+
+def _assembly_relation(a: SVcomposite, b: SVcomposite) -> str:
+    """'same_assembly', 'sibling_assembly' or 'independent'."""
+    cons_a = {(p.samplename, p.consensusID) for p in a.svPatterns}
+    cons_b = {(p.samplename, p.consensusID) for p in b.svPatterns}
+    if cons_a & cons_b:
+        return "same_assembly"
+    crs_a = {(s, c.split(".")[0]) for s, c in cons_a}
+    crs_b = {(s, c.split(".")[0]) for s, c in cons_b}
+    if crs_a & crs_b:
+        return "sibling_assembly"
+    return "independent"
+
+
+def _audit_value(v):
+    """JSON-safe: numpy scalars to Python, nan to None."""
+    if isinstance(v, (bool, np.bool_)):
+        return bool(v)
+    if isinstance(v, (int, np.integer)):
+        return int(v)
+    if isinstance(v, (float, np.floating)):
+        return None if math.isnan(v) else float(v)
+    return v
+
+
+def _audit_pair(
+    svtype: str, a: SVcomposite, b: SVcomposite, decision: bool, reason: str, **features
+) -> None:
+    """One vertical-merge decision for --merge-audit; a no-op when it is off."""
+    if not merge_audit.enabled():
+        return
+    merge_audit.record(
+        stage="vertical",
+        svtype=svtype,
+        relation=_assembly_relation(a, b),
+        decision=decision,
+        reason=reason,
+        chr=a.ref_start[0],
+        pos_a=int(a.ref_start[1]),
+        pos_b=int(b.ref_start[1]),
+        size_a=int(a.get_size()),
+        size_b=int(b.get_size()),
+        patterns_a=merge_audit.pattern_keys(a),
+        patterns_b=merge_audit.pattern_keys(b),
+        **{k: _audit_value(v) for k, v in features.items()},
+    )
+
+
+def _audit_size_features(size_detail: dict) -> dict:
+    """The size test's tolerance and its inputs, for --merge-audit only."""
+    if not merge_audit.enabled():
+        return {}
+    return {k: v for k, v in size_detail.items() if k != "similar"}
+
+
+def _haplotype_gate(a: SVcomposite, b: SVcomposite, svtype: str) -> bool | None:
+    """Decide the pair outright under HAPLOTYPE_AWARE_MERGE, or return None."""
+    if not HAPLOTYPE_AWARE_MERGE:
+        return None
+    relation = _assembly_relation(a, b)
+    if relation == "same_assembly":
+        log.debug(
+            f"VERTICAL_MERGE|{svtype}|REJECT_SAME_ASSEMBLY	a={_svcomposite_short_id(a)}	b={_svcomposite_short_id(b)}"
+        )
+        _audit_pair(svtype, a, b, False, "same_assembly")
+        return False
+    if relation == "sibling_assembly":
+        size_a, size_b = abs(a.get_size()), abs(b.get_size())
+        ok = sizes_similar(size_a, size_b, SIBLING_SIZE_TOLERANCE)
+        log.debug(
+            f"VERTICAL_MERGE|{svtype}|{'ACCEPT' if ok else 'REJECT_SIBLING_SIZE'}	a={_svcomposite_short_id(a)}	b={_svcomposite_short_id(b)}	"
+            f"size_a={size_a}	size_b={size_b}	sibling_tolerance={SIBLING_SIZE_TOLERANCE}"
+        )
+        if not ok:
+            _audit_pair(
+                svtype,
+                a,
+                b,
+                False,
+                "sibling_size",
+                sibling_tolerance=SIBLING_SIZE_TOLERANCE,
+                size_tolerance=size_tolerance(size_a, size_b, SIBLING_SIZE_TOLERANCE),
             )
-    elif issubclass(a.sv_type, SVpatterns.SVpatternDeletion):
-        complexities: list[np.ndarray] = a.get_reference_complexity_tracks()
-        if (
-            complexities is None
-            or len(complexities) == 0
-            or np.sum([np.sum(s) for s in complexities]) == 0
-        ):  # try np.sum(np.fromiter(generator))
-            mean_complexity = 0.0
-        else:
-            mean_complexity = float(
-                np.average(
-                    [np.mean(c) for c in complexities],
-                    weights=[len(c) for c in complexities],
-                )
-            )
-    return mean_complexity
+            return False
+        # sizes agree: the remaining checks (proximity, k-mers) still apply
+    return None
 
 
 def can_merge_svComposites_insertions(
@@ -72,8 +190,6 @@ def can_merge_svComposites_insertions(
     b: SVcomposite,
     apriori_size_difference_fraction_tolerance: float,
     near: int,
-    scale_by_complexity_factor: float,
-    d: float = 2.0,
     min_kmer_overlap: float = 0.7,
     verbose: bool = False,
 ) -> bool:
@@ -105,6 +221,11 @@ def can_merge_svComposites_insertions(
                     "can_merge_svComposites_insertions: SVprimitive must have a genotypeMeasurement with supporting_reads_start to merge."
                 )
 
+    _gate = _haplotype_gate(a, b, "INS")
+    if _gate is False:
+        return False
+    _sibling = HAPLOTYPE_AWARE_MERGE and _assembly_relation(a, b) == "sibling_assembly"
+
     are_near: bool = a.overlaps_any(
         b, tolerance_radius=max(near, max(a.get_size(), b.get_size()))
     )  # either spatially close or share at least one repeatID
@@ -117,49 +238,22 @@ def can_merge_svComposites_insertions(
             print(
                 f"Cannot merge insertions: SVcomposites are not near (tolerance_radius={near}) ({a.get_regions()} vs {b.get_regions()})"
             )
+        _audit_pair("INS", a, b, False, "not_near", near=near)
         return False
 
-    # - have similar sizes, tested with two criteria:
-    #   1) simple fractional size difference check
-    #   2) population-driven Cohen's D on background signals
+    # - have similar sizes (a fraction of the larger size, see `size_tolerance`)
 
     size_a = a.get_size()
     size_b = b.get_size()
-    scale_factor_a = sizetolerance_from_SVcomposite(a)
-    scale_factor_b = sizetolerance_from_SVcomposite(b)
-    size_a_adjusted = lerp(size_a, size_a * scale_factor_a, scale_by_complexity_factor)
-    size_b_adjusted = lerp(size_b, size_b * scale_factor_b, scale_by_complexity_factor)
 
-    # Test 1: Simple fractional size difference check
-    max_size = max(size_a_adjusted, size_b_adjusted)
-    log_size = np.log2(abs(size_a - size_b) + 1)
-    fraction_similar = (
-        max_size > 0
-        and abs(size_a_adjusted - size_b_adjusted)
-        <= (1.0 + apriori_size_difference_fraction_tolerance) * max_size
-    ) or abs(size_a - size_b) < log_size
-
-    # Test 2: Population-driven Cohen's D on background noise signals
-    population_a = np.array(a.get_size_populations(), dtype=np.int32) + size_a
-    population_b = np.array(b.get_size_populations(), dtype=np.int32) + size_b
-    if len(population_a) > 0 and len(population_b) > 0:
-        cohensD = cohens_d(population_a, population_b)
-        population_similar = abs(cohensD) <= abs(d)
-    else:
-        population_similar = False
-
-    similar_size = fraction_similar or population_similar
+    _size = _similar_size_detail(a, b, apriori_size_difference_fraction_tolerance)
+    similar_size = _size["similar"]
 
     if verbose:
         print(
             f"Size comparison: size_a={size_a}, size_b={size_b}, "
-            f"fraction_similar={fraction_similar}, population_similar={population_similar}, "
-            f"similar_size={similar_size}"
+            f"tolerance={_size['size_tolerance']:.1f} bp, similar_size={similar_size}"
         )
-        if len(population_a) > 0 and len(population_b) > 0:
-            print(f"  Cohen's D: {cohensD:.3f}, threshold: {d}")
-        print(f"  Population A sizes: {population_a.tolist()}")
-        print(f"  Population B sizes: {population_b.tolist()}")
 
     # if the inserton is between two break points, then it is necessary to take the sequence from inserted_sequence
     if size_a < 100 and size_b < 100:
@@ -176,7 +270,15 @@ def can_merge_svComposites_insertions(
             f"K-mer similarity: {similarity:.3f}, threshold: {min_kmer_overlap}, similar_kmers: {similar_insertion_kmers}"
         )
 
+    _features = {
+        **_audit_size_features(_size),
+        "kmer_sim": similarity,
+        "kmer_compared": not (size_a < 100 and size_b < 100),
+    }
+    if _sibling:
+        similar_size = True  # decided by _haplotype_gate
     if not similar_size:
+        _audit_pair("INS", a, b, False, "size", **_features)
         log.debug(
             f"VERTICAL_MERGE|INS|REJECT_SIZE	a={_svcomposite_short_id(a)}	b={_svcomposite_short_id(b)}	"
             f"size_a={size_a}	size_b={size_b}	regions_a={_regions_str_from_svcomposite(a)}	regions_b={_regions_str_from_svcomposite(b)}"
@@ -191,6 +293,7 @@ def can_merge_svComposites_insertions(
         )
         if verbose:
             print("Cannot merge insertions: k-mer similarity is too low")
+        _audit_pair("INS", a, b, False, "kmer", **_features)
         return False
 
     log.debug(
@@ -199,6 +302,7 @@ def can_merge_svComposites_insertions(
     )
     if verbose:
         print("Can merge insertions: all criteria passed")
+    _audit_pair("INS", a, b, True, "accept", **_features)
     return True
 
 
@@ -207,8 +311,6 @@ def can_merge_svComposites_deletions(
     b: SVcomposite,
     apriori_size_difference_fraction_tolerance: float,
     near: int,
-    scale_by_complexity_factor: float = 1.0,
-    d: float = 2.0,
     min_kmer_overlap: float = 0.7,
     verbose: bool = False,
 ) -> bool:
@@ -240,6 +342,11 @@ def can_merge_svComposites_deletions(
                     f"can_merge_svComposites_deletions: SVprimitive must have a genotypeMeasurement with supporting_reads_start to merge svPrimitive: {svPrimitive}\nsvPattern: {svPattern}"
                 )
 
+    _gate = _haplotype_gate(a, b, "DEL")
+    if _gate is False:
+        return False
+    _sibling = HAPLOTYPE_AWARE_MERGE and _assembly_relation(a, b) == "sibling_assembly"
+
     are_near: bool = a.overlaps_any(
         b, tolerance_radius=near
     )  # eiter spatially close or share at least one repeatID
@@ -252,45 +359,20 @@ def can_merge_svComposites_deletions(
             print(
                 f"Cannot merge deletions: SVcomposites are not near (tolerance_radius={near}) ({a.get_regions()} vs {b.get_regions()})"
             )
+        _audit_pair("DEL", a, b, False, "not_near", near=near)
         return False
 
     size_a = a.get_size()
     size_b = b.get_size()
-    scale_factor_a = sizetolerance_from_SVcomposite(a)
-    scale_factor_b = sizetolerance_from_SVcomposite(b)
-    size_a_adjusted = lerp(size_a, size_a * scale_factor_a, scale_by_complexity_factor)
-    size_b_adjusted = lerp(size_b, size_b * scale_factor_b, scale_by_complexity_factor)
 
-    # Test 1: Simple fractional size difference check
-    max_size = max(size_a_adjusted, size_b_adjusted)
-    log_size = np.log2(abs(size_a - size_b) + 1)
-    fraction_similar = (
-        max_size > 0
-        and abs(size_a_adjusted - size_b_adjusted)
-        <= (1.0 + apriori_size_difference_fraction_tolerance) * max_size
-    ) or abs(size_a - size_b) < log_size
-
-    # Test 2: Population-driven Cohen's D on background noise signals
-    population_a = np.array(a.get_size_populations(), dtype=np.int32) + size_a
-    population_b = np.array(b.get_size_populations(), dtype=np.int32) + size_b
-    if len(population_a) > 0 and len(population_b) > 0:
-        cohensD = cohens_d(population_a, population_b)
-        population_similar = abs(cohensD) <= abs(d)
-    else:
-        population_similar = False
-
-    similar_size = population_similar or fraction_similar
+    _size = _similar_size_detail(a, b, apriori_size_difference_fraction_tolerance)
+    similar_size = _size["similar"]
 
     if verbose:
         print(
             f"Size comparison: size_a={size_a}, size_b={size_b}, "
-            f"fraction_similar={fraction_similar}, population_similar={population_similar}, "
-            f"similar_size={similar_size}"
+            f"tolerance={_size['size_tolerance']:.1f} bp, similar_size={similar_size}"
         )
-        if len(population_a) > 0 and len(population_b) > 0:
-            print(f"  Cohen's D: {cohensD:.3f}, threshold: {d}")
-        print(f"  Population A sizes: {population_a.tolist()}")
-        print(f"  Population B sizes: {population_b.tolist()}")
 
     if size_a < 100 and size_b < 100:
         similarity = 1.0  # don't compare k-mers for small deletions, they are too short to be meaningful
@@ -308,7 +390,15 @@ def can_merge_svComposites_deletions(
             f"K-mer similarity: {similarity:.3f}, threshold: {min_kmer_overlap}, similar_kmers: {similar_deletion_kmers}"
         )
 
+    _features = {
+        **_audit_size_features(_size),
+        "kmer_sim": similarity,
+        "kmer_compared": not (size_a < 100 and size_b < 100),
+    }
+    if _sibling:
+        similar_size = True  # decided by _haplotype_gate
     if not similar_size:
+        _audit_pair("DEL", a, b, False, "size", **_features)
         log.debug(
             f"VERTICAL_MERGE|DEL|REJECT_SIZE	a={_svcomposite_short_id(a)}	b={_svcomposite_short_id(b)}	"
             f"size_a={size_a}|size_b={size_b}|regions_a={_regions_str_from_svcomposite(a)}|regions_b={_regions_str_from_svcomposite(b)}"
@@ -323,7 +413,7 @@ def can_merge_svComposites_deletions(
         )
         if verbose:
             print("Cannot merge deletions: k-mer similarity is too low")
-
+        _audit_pair("DEL", a, b, False, "kmer", **_features)
         return False
 
     log.debug(
@@ -332,16 +422,15 @@ def can_merge_svComposites_deletions(
     )
     if verbose:
         print("Can merge deletions: all criteria passed")
+    _audit_pair("DEL", a, b, True, "accept", **_features)
     return True
 
 
 def vertically_merged_svComposites_from_group(
     group: list[SVcomposite],
-    d: float,
     near: int,
     min_kmer_overlap: float,
     apriori_size_difference_fraction_tolerance: float,
-    scale_by_complexity_factor: float = 1.0,
     verbose: bool = False,
 ) -> list[SVcomposite]:
     # The group is divided into subgroups with shared SV types
@@ -410,34 +499,27 @@ def vertically_merged_svComposites_from_group(
 
     merged_insertions = merge_insertions(
         insertions=list(insertions.values()),
-        d=d,
         near=near,
         min_kmer_overlap=min_kmer_overlap,
         verbose=verbose,
         apriori_size_difference_fraction_tolerance=apriori_size_difference_fraction_tolerance,
-        scale_by_complexity_factor=scale_by_complexity_factor,
     )
     merged_deletions = merge_deletions(
         deletions=list(deletions.values()),
-        d=d,
         near=near,
         min_kmer_overlap=min_kmer_overlap,
         verbose=verbose,
         apriori_size_difference_fraction_tolerance=apriori_size_difference_fraction_tolerance,
-        scale_by_complexity_factor=scale_by_complexity_factor,
     )
     merged_inversions = merge_inversions(
         inversions=list(inversions.values()),
-        d=d,
         near=near,
         min_kmer_overlap=min_kmer_overlap,
         verbose=verbose,
         apriori_size_difference_fraction_tolerance=apriori_size_difference_fraction_tolerance,
-        scale_by_complexity_factor=scale_by_complexity_factor,
     )
     merged_breakends = merge_breakends(
         breakends=list(breakends.values()),
-        d=d,
         near=near,
         min_kmer_overlap=min_kmer_overlap,
         verbose=verbose,
@@ -481,11 +563,9 @@ def merge_alt_count_dicts(
 
 def merge_insertions(
     insertions: list[SVcomposite],
-    d: float,
     near: int,
     min_kmer_overlap: float,
     apriori_size_difference_fraction_tolerance: float,
-    scale_by_complexity_factor: float = 1.0,
     verbose: bool = False,
 ) -> list[SVcomposite]:
     # 1) test if they have svPatterns
@@ -530,9 +610,7 @@ def merge_insertions(
                 a=insertions[i],
                 b=insertions[j],
                 apriori_size_difference_fraction_tolerance=apriori_size_difference_fraction_tolerance,
-                d=d,
                 near=near,
-                scale_by_complexity_factor=scale_by_complexity_factor,
                 min_kmer_overlap=min_kmer_overlap,
                 verbose=verbose,
             ):
@@ -561,11 +639,9 @@ def merge_insertions(
 
 def merge_deletions(
     deletions: list[SVcomposite],
-    d: float,
     near: int,
     min_kmer_overlap: float,
     apriori_size_difference_fraction_tolerance: float,
-    scale_by_complexity_factor: float,
     verbose: bool = False,
 ) -> list[SVcomposite]:
     """Merge deletions that overlap on the reference and have similar sizes."""
@@ -590,9 +666,7 @@ def merge_deletions(
                 a=deletions[i],
                 b=deletions[j],
                 apriori_size_difference_fraction_tolerance=apriori_size_difference_fraction_tolerance,
-                d=d,
                 near=near,
-                scale_by_complexity_factor=scale_by_complexity_factor,
                 min_kmer_overlap=min_kmer_overlap,
                 verbose=verbose,
             ):
@@ -627,8 +701,6 @@ def can_merge_svComposites_inversions(
     b: SVcomposite,
     apriori_size_difference_fraction_tolerance: float,
     near: int,
-    scale_by_complexity_factor: float,
-    d: float = 2.0,
     min_kmer_overlap: float = 0.7,
     verbose: bool = False,
 ) -> bool:
@@ -687,41 +759,15 @@ def can_merge_svComposites_inversions(
     # this allows to merge e.g. inverted dels with inverted dups given a stronger local noise.
     size_a = a.get_size()
     size_b = b.get_size()
-    scale_factor_a = sizetolerance_from_SVcomposite(a)
-    scale_factor_b = sizetolerance_from_SVcomposite(b)
-    size_a_adjusted = lerp(size_a, size_a * scale_factor_a, scale_by_complexity_factor)
-    size_b_adjusted = lerp(size_b, size_b * scale_factor_b, scale_by_complexity_factor)
 
-    # Test 1: Simple fractional size difference check
-    max_size = max(size_a_adjusted, size_b_adjusted)
-    log_size = np.log2(abs(size_a - size_b) + 1)
-    fraction_similar = (
-        max_size > 0
-        and abs(size_a_adjusted - size_b_adjusted)
-        <= (1.0 + apriori_size_difference_fraction_tolerance) * max_size
-    ) or abs(size_a - size_b) < log_size
-
-    # Test 2: Population-driven Cohen's D on background noise signals
-    population_a = np.array(a.get_size_populations(), dtype=np.int32) + size_a
-    population_b = np.array(b.get_size_populations(), dtype=np.int32) + size_b
-    if len(population_a) > 0 and len(population_b) > 0:
-        cohensD = cohens_d(population_a, population_b)
-        population_similar = abs(cohensD) <= abs(d)
-    else:
-        population_similar = False
-
-    similar_size = fraction_similar or population_similar
+    _size = _similar_size_detail(a, b, apriori_size_difference_fraction_tolerance)
+    similar_size = _size["similar"]
 
     if verbose:
         print(
             f"Size comparison: size_a={size_a}, size_b={size_b}, "
-            f"fraction_similar={fraction_similar}, population_similar={population_similar}, "
-            f"similar_size={similar_size}"
+            f"tolerance={_size['size_tolerance']:.1f} bp, similar_size={similar_size}"
         )
-        if len(population_a) > 0 and len(population_b) > 0:
-            print(f"  Cohen's D: {cohensD:.3f}, threshold: {d}")
-        print(f"  Population A sizes: {population_a.tolist()}")
-        print(f"  Population B sizes: {population_b.tolist()}")
 
     # Use inserted sequences from inversions for k-mer similarity comparison
     # For inversions, we need to get the inverted sequences (inserted_sequence from SVpatternInversion)
@@ -780,11 +826,9 @@ def can_merge_svComposites_inversions(
 
 def merge_inversions(
     inversions: list[SVcomposite],
-    d: float,
     near: int,
     min_kmer_overlap: float,
     apriori_size_difference_fraction_tolerance: float,
-    scale_by_complexity_factor: float = 1.0,
     verbose: bool = False,
 ) -> list[SVcomposite]:
     """Merge inversions that overlap on the reference and have similar sizes."""
@@ -836,9 +880,7 @@ def merge_inversions(
             if can_merge_svComposites_inversions(
                 a=inversions[i],
                 b=inversions[j],
-                d=d,
                 near=near,
-                scale_by_complexity_factor=scale_by_complexity_factor,
                 min_kmer_overlap=min_kmer_overlap,
                 apriori_size_difference_fraction_tolerance=apriori_size_difference_fraction_tolerance,
                 verbose=verbose,
@@ -874,7 +916,6 @@ def can_merge_svComposites_breakends(
     b: SVcomposite,
     apriori_size_difference_fraction_tolerance: float,
     near: int,
-    d: float = 2.0,
     min_kmer_overlap: float = 0.7,
     verbose: bool = False,
 ) -> bool:
@@ -969,7 +1010,6 @@ def can_merge_svComposites_breakends(
 
 def merge_breakends(
     breakends: list[SVcomposite],
-    d: float,
     near: int,
     min_kmer_overlap: float,
     apriori_size_difference_fraction_tolerance: float,
@@ -1021,7 +1061,6 @@ def merge_breakends(
                 a=breakends[i],
                 b=breakends[j],
                 apriori_size_difference_fraction_tolerance=apriori_size_difference_fraction_tolerance,
-                d=d,
                 near=near,
                 min_kmer_overlap=min_kmer_overlap,
                 verbose=verbose,
@@ -1198,10 +1237,8 @@ def merge_adjacencies(
 def merge_svComposites_across_chromosomes(
     svComposites: list[SVcomposite],
     apriori_size_difference_fraction_tolerance: float,
-    max_cohens_d: float,
     near: int,
     min_kmer_overlap: float,
-    scale_by_complexity_factor: float,
     verbose: bool = False,
 ) -> list[SVcomposite]:
     """
@@ -1276,11 +1313,9 @@ def merge_svComposites_across_chromosomes(
 
             merged = vertically_merged_svComposites_from_group(
                 group=svComposite_group,
-                d=max_cohens_d,
                 near=near,
                 min_kmer_overlap=min_kmer_overlap,
                 apriori_size_difference_fraction_tolerance=apriori_size_difference_fraction_tolerance,
-                scale_by_complexity_factor=scale_by_complexity_factor,
                 verbose=verbose,
             )
 
@@ -1299,14 +1334,248 @@ def merge_svComposites_across_chromosomes(
     return merged_svComposites
 
 
+def _candidate_groups_for_chromosome(
+    chr_name: str, svComposites: list[SVcomposite], near: int
+) -> list[set[int]]:
+    """Candidate groups of the vertical merge: connected components of composites
+    whose consensus-alignment intervals on chr_name overlap (intervals shorter
+    than `near` are padded by `near` on each side). Two composites of the same
+    sample and consensus are not connected directly."""
+    overlaptree = IntervalTree()
+    for idx, svComposite in enumerate(svComposites):
+        for svp in svComposite.svPatterns:
+            genome_intervals = svp.get_consensus_aln_intervals_from_svPrimitives()
+            for interval_chr, start, end in genome_intervals:
+                if interval_chr != chr_name:
+                    continue
+                if start > end:
+                    start, end = end, start
+                if end - start < near:
+                    start -= near
+                    end += near
+                if start < 0:
+                    start = 0
+                overlaptree.addi(start, end, {idx})
+    log.debug(
+        "CHROMOSOME_MERGE|CHR|OVERLAP_TREE_BUILT|chr=%s|n_intervals=%d",
+        chr_name,
+        len(overlaptree),
+    )
+    uf = UnionFind(range(len(svComposites)))
+    overlaptree.merge_overlaps(data_reducer=lambda x, y: x.union(y))
+    for interval in overlaptree:
+        indices = list(set(interval.data))
+        for i in range(len(indices)):
+            for j in range(i + 1, len(indices)):
+                a, b = svComposites[indices[i]], svComposites[indices[j]]
+                # vertical merging is across samples and consensuses
+                if (
+                    a.svPatterns[0].consensusID == b.svPatterns[0].consensusID
+                    and a.svPatterns[0].samplename == b.svPatterns[0].samplename
+                ):
+                    continue
+                uf.union_by_name(indices[i], indices[j])
+    return uf.get_connected_components(allow_singletons=True)
+
+
+def _candidate_groups_job(args) -> list[list[int]]:
+    chr_name, svComposites, near = args
+    return [
+        sorted(cc)
+        for cc in _candidate_groups_for_chromosome(chr_name, svComposites, near)
+    ]
+
+
+def merge_group_with_core_alignment(
+    group: list[SVcomposite],
+    cores: dict[tuple[str, str], tuple[int, str]],
+    apriori_size_difference_fraction_tolerance: float,
+    near: int,
+    min_kmer_overlap: float,
+    params,
+    keep_pair_log: bool = False,
+    verbose: bool = False,
+):
+    """Vertical merge of one candidate group with --core-alignment-merge.
+
+    INS and DEL composites are merged by
+    `core_alignment_merge.merge_group_with_core_alignments` (the pairwise rule
+    decides the pairs the alignment cannot judge), inversions by the pairwise
+    rule with the haplotype gate made transitive, the other types as without
+    the switch. Returns (merged composites, GroupStats, pair log rows or None).
+    """
+    from functools import partial
+
+    from . import core_alignment_merge as cam
+
+    stats = cam.GroupStats()
+    pair_log: list[dict] | None = [] if keep_pair_log else None
+    rules = {
+        name: partial(
+            rule,
+            apriori_size_difference_fraction_tolerance=apriori_size_difference_fraction_tolerance,
+            near=near,
+            min_kmer_overlap=min_kmer_overlap,
+        )
+        for name, rule in (
+            ("ins", can_merge_svComposites_insertions),
+            ("del", can_merge_svComposites_deletions),
+            ("inv", can_merge_svComposites_inversions),
+        )
+    }
+    merged, rest = cam.merge_group_with_core_alignments(
+        group=group,
+        cores=cores,
+        old_rule_ins=lambda a, b: rules["ins"](a=a, b=b),
+        old_rule_del=lambda a, b: rules["del"](a=a, b=b),
+        params=params,
+        stats=stats,
+        pair_log=pair_log,
+    )
+    inversions = [
+        s for s in rest if issubclass(s.sv_type, SVpatterns.SVpatternInversion)
+    ]
+    others = [
+        s for s in rest if not issubclass(s.sv_type, SVpatterns.SVpatternInversion)
+    ]
+    merged.extend(cam.guarded_union(inversions, lambda a, b: rules["inv"](a=a, b=b)))
+    if len(others) > 1:
+        merged.extend(
+            vertically_merged_svComposites_from_group(
+                group=others,
+                near=near,
+                min_kmer_overlap=min_kmer_overlap,
+                apriori_size_difference_fraction_tolerance=apriori_size_difference_fraction_tolerance,
+                verbose=verbose,
+            )
+        )
+    else:
+        merged.extend(others)
+    return merged, stats, pair_log
+
+
+def _merge_groups_with_core_alignment_job(args):
+    tasks, kwargs = args
+    return [
+        (task_id, *merge_group_with_core_alignment(group, cores, **kwargs))
+        for task_id, group, cores in tasks
+    ]
+
+
+def _group_cores(
+    group: list[SVcomposite], cores: dict[tuple[str, str], tuple[int, str]]
+) -> dict[tuple[str, str], tuple[int, str]]:
+    keys = {(p.samplename, p.consensusID) for svc in group for p in svc.svPatterns}
+    return {k: cores[k] for k in keys if k in cores}
+
+
+def merge_svComposites_with_core_alignment(
+    chr_groups: dict[str, list[SVcomposite]],
+    core_alignment,
+    apriori_size_difference_fraction_tolerance: float,
+    near: int,
+    min_kmer_overlap: float,
+    threads: int = 1,
+    verbose: bool = False,
+) -> list[SVcomposite]:
+    """Vertical merge of all chromosomes with --core-alignment-merge.
+
+    The candidate groups are those of the default merge. They are merged in
+    parallel group by group (not chromosome by chromosome: the alignment work is
+    concentrated in a few large groups), largest first, and returned in
+    chromosome and group order, so the result does not depend on scheduling.
+    `core_alignment` is a `core_alignment_merge.CoreAlignmentMerge`.
+    """
+    import json
+
+    from . import core_alignment_merge as cam
+
+    chr_names = list(chr_groups)
+    workers = max(1, threads)
+    with ProcessPoolExecutor(max_workers=workers) as executor:
+        groups_per_chr = list(
+            executor.map(
+                _candidate_groups_job,
+                [(c, chr_groups[c], near) for c in chr_names],
+            )
+        )
+        results: dict[tuple[int, int], list[SVcomposite]] = {}
+        tasks = []  # (cost, (chr index, group index), group, cores)
+        for ci, (chr_name, groups) in enumerate(
+            zip(chr_names, groups_per_chr, strict=True)
+        ):
+            for gi, cc in enumerate(groups):
+                group = [chr_groups[chr_name][idx] for idx in cc]
+                if len(group) == 1:
+                    results[(ci, gi)] = group
+                    continue
+                group_cores = _group_cores(group, core_alignment.cores)
+                bp = sum(len(seq) for _, seq in group_cores.values())
+                tasks.append((bp * len(group_cores), (ci, gi), group, group_cores))
+        # largest groups first; the small ones in batches of similar total cost
+        tasks.sort(key=lambda t: (-t[0], t[1]))
+        budget = max(1, sum(t[0] for t in tasks) // (workers * 32))
+        batches: list[list] = []
+        batch: list = []
+        batch_cost = 0
+        for cost, task_id, group, group_cores in tasks:
+            batch.append((task_id, group, group_cores))
+            batch_cost += cost
+            if batch_cost >= budget or len(batch) >= 500:
+                batches.append(batch)
+                batch, batch_cost = [], 0
+        if batch:
+            batches.append(batch)
+        kwargs = {
+            "apriori_size_difference_fraction_tolerance": apriori_size_difference_fraction_tolerance,
+            "near": near,
+            "min_kmer_overlap": min_kmer_overlap,
+            "params": core_alignment.params,
+            "keep_pair_log": core_alignment.pair_log_dir is not None,
+            "verbose": verbose,
+        }
+        log.info(
+            "CORE_ALN_MERGE|SCHEDULE|groups=%d|singletons=%d|batches=%d|workers=%d",
+            len(tasks),
+            len(results),
+            len(batches),
+            workers,
+        )
+        total = cam.GroupStats()
+        pair_logs: dict[int, list[tuple[int, list[dict]]]] = defaultdict(list)
+        for batch_results in tqdm(
+            executor.map(
+                _merge_groups_with_core_alignment_job,
+                [(b, kwargs) for b in batches],
+            ),
+            total=len(batches),
+            desc="Merging candidate groups",
+        ):
+            for task_id, merged, stats, pair_log in batch_results:
+                results[task_id] = merged
+                total.add(stats)
+                if pair_log:
+                    pair_logs[task_id[0]].append((task_id[1], pair_log))
+    log.info("CORE_ALN_MERGE|SUMMARY|%s", attrs.asdict(total))
+    if core_alignment.pair_log_dir is not None:
+        for ci, rows in pair_logs.items():
+            safe = chr_names[ci].replace("/", "_")
+            with open(f"{core_alignment.pair_log_dir}/pairs.{safe}.jsonl", "w") as f:
+                for _gi, pair_log in sorted(rows, key=lambda r: r[0]):
+                    for row in pair_log:
+                        f.write(json.dumps(row, default=str) + "\n")
+    merged_svComposites: list[SVcomposite] = []
+    for task_id in sorted(results):
+        merged_svComposites.extend(results[task_id])
+    return merged_svComposites
+
+
 def merge_svComposites_for_chromosome(
     chr_name: str,
     svComposites: list[SVcomposite],
     apriori_size_difference_fraction_tolerance: float,
-    max_cohens_d: float,
     near: int,
     min_kmer_overlap: float,
-    scale_by_complexity_factor: float = 1.0,
     verbose: bool = False,
 ) -> list[SVcomposite]:
     """
@@ -1316,59 +1585,9 @@ def merge_svComposites_for_chromosome(
     log.debug(
         "CHROMOSOME_MERGE|CHR|START|chr=%s|n_composites=%d", chr_name, len(svComposites)
     )
-
-    # Build overlap trees for this chromosome only
-    overlaptree = IntervalTree()
-    for idx, svComposite in enumerate(svComposites):
-        for svp in svComposite.svPatterns:
-            genome_intervals = svp.get_consensus_aln_intervals_from_svPrimitives()
-            for interval_chr, start, end in genome_intervals:
-                # Skip intervals not on this chromosome
-                if interval_chr != chr_name:
-                    continue
-
-                if start > end:
-                    start, end = end, start
-                if end - start < near:
-                    start -= near
-                    end += near
-                if start < 0:
-                    start = 0
-                overlaptree.addi(start, end, {idx})
-
-    # Merge overlapping intervals
-    log.debug(
-        "CHROMOSOME_MERGE|CHR|OVERLAP_TREE_BUILT|chr=%s|n_intervals=%d",
-        chr_name,
-        len(overlaptree),
+    connected_components = _candidate_groups_for_chromosome(
+        chr_name, svComposites, near
     )
-    uf = UnionFind(range(len(svComposites)))
-    overlaptree.merge_overlaps(data_reducer=lambda x, y: x.union(y))
-
-    for interval in overlaptree:
-        indices = list(set(interval.data))
-        if len(indices) > 1:
-            for i in range(len(indices)):
-                for j in range(i + 1, len(indices)):
-                    # Don't merge if same sample and consensus are identical - this is vertical merging (across samples and consensuses)
-                    if (
-                        svComposites[indices[i]].svPatterns[0].consensusID
-                        == svComposites[indices[j]].svPatterns[0].consensusID
-                        and svComposites[indices[i]].svPatterns[0].samplename
-                        == svComposites[indices[j]].svPatterns[0].samplename
-                    ):
-                        log.debug(
-                            "CHROMOSOME_MERGE|CHR|SKIP_SAME_SAMPLE_CONSENSUS|chr=%s|consensusID=%s|sample=%s",
-                            chr_name,
-                            svComposites[indices[i]].svPatterns[0].consensusID,
-                            svComposites[indices[i]].svPatterns[0].samplename,
-                        )
-                        continue
-                    else:
-                        uf.union_by_name(indices[i], indices[j])
-
-    # Get connected components and merge groups
-    connected_components = uf.get_connected_components(allow_singletons=True)
     merged_svComposites = []
 
     log.debug(
@@ -1392,11 +1611,9 @@ def merge_svComposites_for_chromosome(
             )
             merged = vertically_merged_svComposites_from_group(
                 group=svComposite_group,
-                d=max_cohens_d,
                 near=near,
                 min_kmer_overlap=min_kmer_overlap,
                 apriori_size_difference_fraction_tolerance=apriori_size_difference_fraction_tolerance,
-                scale_by_complexity_factor=scale_by_complexity_factor,
                 verbose=verbose,
             )
             merged_svComposites.extend(merged)
@@ -1420,15 +1637,17 @@ def merge_svComposites_for_chromosome(
 def merge_svComposites(
     svComposites: list[SVcomposite],
     apriori_size_difference_fraction_tolerance: float,
-    max_cohens_d: float,
     near: int,
     min_kmer_overlap: float,
-    scale_by_complexity_factor: float,
     verbose: bool = False,
     threads: int = 1,
+    core_alignment=None,
 ) -> list[SVcomposite]:
     """
     Merge SVcomposites across samples, optionally using parallel processing per chromosome.
+
+    With `core_alignment` (a `core_alignment_merge.CoreAlignmentMerge`), INS and
+    DEL composites are merged by --core-alignment-merge.
     """
     # Group SVcomposites by chromosome
     log.debug(f"Grouping {len(svComposites)} SVcomposites by chromosome...")
@@ -1459,7 +1678,17 @@ def merge_svComposites(
 
     merged_svComposites = []
 
-    if threads > 1:
+    if core_alignment is not None:
+        merged_svComposites = merge_svComposites_with_core_alignment(
+            chr_groups=chr_groups,
+            core_alignment=core_alignment,
+            apriori_size_difference_fraction_tolerance=apriori_size_difference_fraction_tolerance,
+            near=near,
+            min_kmer_overlap=min_kmer_overlap,
+            threads=threads,
+            verbose=verbose,
+        )
+    elif threads > 1:
         # Parallel processing per chromosome
         log.info(f"Processing chromosomes in parallel with {threads} workers")
 
@@ -1468,10 +1697,8 @@ def merge_svComposites(
         worker_fn = partial(
             merge_svComposites_for_chromosome,
             apriori_size_difference_fraction_tolerance=apriori_size_difference_fraction_tolerance,
-            max_cohens_d=max_cohens_d,
             near=near,
             min_kmer_overlap=min_kmer_overlap,
-            scale_by_complexity_factor=scale_by_complexity_factor,
             verbose=verbose,
         )
 
@@ -1505,10 +1732,8 @@ def merge_svComposites(
                 chr_name=chr_name,
                 svComposites=chr_svComposites,
                 apriori_size_difference_fraction_tolerance=apriori_size_difference_fraction_tolerance,
-                max_cohens_d=max_cohens_d,
                 near=near,
                 min_kmer_overlap=min_kmer_overlap,
-                scale_by_complexity_factor=scale_by_complexity_factor,
                 verbose=verbose,
             )
             merged_svComposites.extend(chr_merged)
@@ -1519,10 +1744,8 @@ def merge_svComposites(
         merge_svComposites_across_chromosomes(
             svComposites=cpx_groups,
             apriori_size_difference_fraction_tolerance=apriori_size_difference_fraction_tolerance,
-            max_cohens_d=max_cohens_d,
             near=near,
             min_kmer_overlap=min_kmer_overlap,
-            scale_by_complexity_factor=scale_by_complexity_factor,
             verbose=verbose,
         )
     )

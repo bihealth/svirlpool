@@ -46,8 +46,6 @@ class SVPatternProcessingParams:
     min_bnd_size: int
     min_signal_size: int
     max_del_size: int
-    distance_scale: float
-    falloff: float
     max_fourrelations_gap_size: int
     signal_loss_log_dir: Path | None = None
     logfile: Path | None = None
@@ -117,19 +115,14 @@ def svPrimitives_to_svPatterns(
     return svpatterns
 
 
-def add_consensus_sequence_and_size_distortions_to_svPatterns(
+def add_consensus_sequences_to_svPatterns(
     consensus_objects: dict[str, consensus_class.Consensus],
     svPatterns: list[SVpatterns.SVpatternType],
-    distance_scale: float,
-    falloff: float,
 ) -> list[SVpatterns.SVpatternType]:
-    """Add size distortions and inserted sequences to SVpatterns based on consensus results.
+    """Add the inserted / clipped / context sequences from the consensus to SVpatterns.
 
     This function processes SVpatterns one by one to avoid heavy memory re-allocations.
-    Each processed element is copied to a new output list and deleted from input to free memory.
-
-    Returns:
-        list[SVpatterns.SVpatternType]: New list with processed SVpatterns
+    Each processed element is copied to a new output list.
     """
     # Group SVpatterns by consensusID for efficient lookup
     svPatterns_dict = {}
@@ -149,25 +142,7 @@ def add_consensus_sequence_and_size_distortions_to_svPatterns(
             if idx in processed_indices:
                 continue
 
-            # Process the SVpattern - create a copy to avoid modifying original
             processed_svp = svp  # reference is sufficient
-
-            # Get the size distortions from the consensus
-            size_distortions = SVpatterns.distortions_by_svPattern(
-                svPattern=processed_svp,
-                consensus=consensus,
-                distance_scale=distance_scale,
-                falloff=falloff,
-            )
-            log.debug(
-                f"Size distortions for SVpattern {processed_svp.consensusID} in consensus {consensusID}: {size_distortions}"
-            )
-            if size_distortions is not None and len(size_distortions) > 0:
-                processed_svp.size_distortions = size_distortions
-            else:
-                raise ValueError(
-                    f"No size distortions found for SVpattern {processed_svp.consensusID} in consensus {consensusID}. This should not happen. Please check the input data. svPatterns: {processed_svp}\n{consensus}"
-                )
 
             # Set sequences based on SVpattern type
             if isinstance(processed_svp, SVpatterns.SVpatternInsertion) or isinstance(
@@ -205,11 +180,11 @@ def add_consensus_sequence_and_size_distortions_to_svPatterns(
                     log.error(f"Error generating log ID for SVpattern: {e}")
                     id_str = f"consensusID={processed_svp.consensusID}|crID={processed_svp.consensusID.split('.')[0]}|type={type(processed_svp)}"
                 log.debug(
-                    f"DROPPED::add_consensus_sequence_and_size_distortions_to_svPatterns::(SV type not supported), svpattern={id_str}"
+                    f"DROPPED::add_consensus_sequences_to_svPatterns::(SV type not supported), svpattern={id_str}"
                 )
                 # _loss_logger = get_signal_loss_logger()
                 # _loss_logger.log_skipped(
-                #     stage="add_consensus_sequence_and_size_distortions_to_svPatterns",
+                #     stage="add_consensus_sequences_to_svPatterns",
                 #     consensusID=consensusID,
                 #     reason="unsupported_SVpattern_type_for_alt_sequence",
                 #     details={"svpattern_type": str(type(processed_svp).__name__)},
@@ -625,11 +600,13 @@ def write_consensus_files_for_parallel_processing(
                     f"Consensus {consensus.ID} has no consensus_padding. This should not happen. Please check the input data."
                 )
 
+            # The description says where the core lies in the padded sequence;
+            # svirltile.db keeps it, so the core can be cut out again later.
             padded_seqRec = SeqRecord(
                 seq=Seq(consensus.consensus_padding.sequence),
                 id=consensus.ID,
                 name=consensus.ID,
-                description="",
+                description=consensus.padded_description(),
             )
             log.debug(
                 f"Writing padded consensus {consensus.ID} with length {len(consensus.consensus_padding.sequence)} to fasta file"
@@ -1678,7 +1655,9 @@ def write_sequence_fastas_to_file(
     )
 
 
-def _process_consensus_objects_to_svPatterns(params: SVPatternProcessingParams):
+def _process_consensus_objects_to_svPatterns(
+    params: SVPatternProcessingParams,
+) -> None:
     """Process consensus objects to SV patterns for a single partition.
 
     Args:
@@ -1836,15 +1815,13 @@ def _process_consensus_objects_to_svPatterns(params: SVPatternProcessingParams):
                 f"After svPrimitives_to_svPatterns. {len(svPatterns)} SV patterns of types found: {svp_types}"
             )
             # TODO: rewrite to not use input_consensus_container_results but the ready-made data files
-            svPatterns = add_consensus_sequence_and_size_distortions_to_svPatterns(
+            svPatterns = add_consensus_sequences_to_svPatterns(
                 consensus_objects=consensus_objs,
                 svPatterns=svPatterns,
-                distance_scale=params.distance_scale,
-                falloff=params.falloff,
             )
             svp_types = {svp.get_sv_type() for svp in svPatterns}
             log.warning(
-                f"After add_consensus_sequence_and_size_distortions_to_svPatterns. {len(svPatterns)} SV patterns of types found: {svp_types}"
+                f"After add_consensus_sequences_to_svPatterns. {len(svPatterns)} SV patterns of types found: {svp_types}"
             )
 
             # todo: re-write necessary?
@@ -1902,8 +1879,6 @@ def svPatterns_from_consensus_sequences(
     min_signal_size: int,
     min_bnd_size: int,
     max_del_size: int,
-    distance_scale: float,
-    falloff: float,
     max_fourrelations_gap_size: int = 500_000,
     tmp_dir_path: Path | str | None = None,
     batchsize: int = 100,
@@ -2076,8 +2051,6 @@ def svPatterns_from_consensus_sequences(
                     min_bnd_size=min_bnd_size,
                     min_signal_size=min_signal_size,
                     max_del_size=max_del_size,
-                    distance_scale=distance_scale,
-                    falloff=falloff,
                     max_fourrelations_gap_size=max_fourrelations_gap_size,
                     signal_loss_log_dir=_signal_loss_log_dir
                     if _signal_loss_log_dir
@@ -2220,18 +2193,6 @@ def get_parser():
         help="Maximum gap size for four-relations analysis in SVpattern generation (default: 500000). Controls detection of complex SV patterns like inversions.",
     )
     parser.add_argument(
-        "--distance-scale",
-        type=float,
-        default=5000.0,
-        help="Distance scale for size distortion calculation (default: 5000.0). Controls the width of the decay function. Make much smaller if no tandem repeats are present.",
-    )
-    parser.add_argument(
-        "--falloff",
-        type=float,
-        default=1.0,
-        help="Falloff for size distortion calculation (default: 1.0). This controls the shape of the distance decay function. A lower value means a slower decay, which is better at noisy loci.",
-    )
-    parser.add_argument(
         "--sqlite-timeout",
         type=int,
         default=30,
@@ -2324,8 +2285,6 @@ def main():
         min_signal_size=args.min_signal_size,
         min_bnd_size=args.min_bnd_size,
         max_del_size=args.max_del_size,
-        distance_scale=args.distance_scale,
-        falloff=args.falloff,
         max_fourrelations_gap_size=args.max_fourrelations_gap_size,
         tmp_dir_path=args.tmp_dir_path,
         signal_loss_log=args.signal_loss_log,

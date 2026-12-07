@@ -3,7 +3,12 @@ import logging
 import tempfile
 from pathlib import Path
 
-from svirlpool.localassembly import SVpatterns, SVprimitives, consensus_align
+from svirlpool.localassembly import (
+    SVpatterns,
+    SVprimitives,
+    consensus_align,
+    consensus_class,
+)
 
 # %%
 
@@ -314,3 +319,143 @@ def test_svPrimitives_to_svPatterns_inv15():
     assert type(result[0]) == SVpatterns.SVpatternInversion
     assert 4 == len(result[0].SVprimitives)
     assert 13 == result[0].SVprimitives[0].get_total_support()
+
+
+# %%
+# ---------------------------------------------------------------------------
+# add_consensus_sequences_to_svPatterns on a genuinely matched
+# (Consensus, SVprimitives) pair taken from ONE real run, so the objects under
+# test are objects the pipeline can actually produce. It was generated with:
+#
+#   from svirlpool.localassembly import consensus_align, SVpatterns
+#   cons = {}
+#   for ccr in consensus_align.parse_crs_container_results(
+#           RUN / "wd/consensus/0/consensus.batch_0.jsonl"):
+#       cons.update(ccr.consensus_dicts)
+#   c = cons["0.1"]
+#   p = [p for p in SVpatterns.read_svPatterns_from_db(RUN / "wd/svirltile.db")
+#        if p.consensusID == "0.1" and p.ref_start == 157299125][0]
+#   json.dump({"consensus": c.unstructure(),
+#              "SVprimitives": [s.unstructure() for s in p.SVprimitives],
+#              "max_del_size": 100_000}, gzip.open(OUT, "wt"), indent=1)
+#
+# where RUN is a svirlpool run on HG002 chr6:157,290,937-157,340,937 (GRCh38,
+# production defaults). Do NOT pair fixtures by consensus ID alone: IDs are
+# "<crID>.<subID>" and are only unique within a run, so two files from
+# different datasets can share an ID while describing loci megabases apart.
+# ---------------------------------------------------------------------------
+
+MATCHED_PAIR_FIXTURE = (
+    DATADIR / "consensus_align" / "matched_pair.chr6_157299125.json.gz"
+)
+
+
+def load_matched_pattern_and_consensus() -> tuple[
+    SVpatterns.SVpatternType, consensus_class.Consensus
+]:
+    """Load a genuinely matched SVpattern/Consensus pair from one real run.
+
+    The SVpattern is rebuilt from its SVprimitives the way production does, so it
+    arrives without any consensus-derived sequence — the state
+    ``add_consensus_sequences_to_svPatterns`` expects.
+
+    The assertions below are the point of this helper: they pin the invariants a
+    matched pair must satisfy, so a mismatched pair can never silently be used as
+    test input again.
+    """
+    import json
+    from gzip import open as gzip_open
+
+    import cattrs
+
+    with gzip_open(MATCHED_PAIR_FIXTURE, "rt") as f:
+        data = json.load(f)
+
+    consensus = cattrs.structure(data["consensus"], consensus_class.Consensus)
+    sv_primitives = [
+        cattrs.structure(svp, SVprimitives.SVprimitive) for svp in data["SVprimitives"]
+    ]
+    patterns = SVpatterns.parse_SVprimitives_to_SVpatterns(
+        SVprimitives=sv_primitives, max_del_size=data["max_del_size"]
+    )
+    assert 1 == len(patterns), (
+        f"fixture must describe exactly one SVpattern: {patterns}"
+    )
+    pattern = patterns[0]
+
+    # --- invariants of a matched pair -------------------------------------
+    assert consensus.ID == pattern.consensusID, (
+        f"consensus {consensus.ID} does not belong to pattern {pattern.consensusID}"
+    )
+
+    supporting_reads = set(pattern.get_supporting_reads())
+    consensus_reads = consensus.get_used_readnames()
+    assert supporting_reads, "the pattern must have supporting reads"
+    assert supporting_reads <= consensus_reads, (
+        "every supporting read of the pattern must be a read of the consensus; "
+        f"{len(supporting_reads - consensus_reads)} of {len(supporting_reads)} are not — "
+        "the two fixtures do not belong together"
+    )
+
+    assert consensus.consensus_padding is not None
+    padding_left = consensus.consensus_padding.padding_size_left
+    core_start = pattern.read_start - padding_left
+    core_end = pattern.read_end - padding_left
+    assert 0 <= core_start <= core_end <= len(consensus.consensus_sequence), (
+        f"the pattern's consensus-local interval [{core_start}, {core_end}] falls "
+        f"outside the consensus sequence [0, {len(consensus.consensus_sequence)}] — "
+        "the two fixtures do not belong together"
+    )
+
+    return pattern, consensus
+
+
+def test_matched_pair_fixture_is_a_coherent_production_object():
+    """The fixture really is one pattern and one consensus from the same run."""
+    pattern, consensus = load_matched_pattern_and_consensus()
+
+    assert "0.1" == consensus.ID
+    assert ("chr6", 157299125, 157299125) == pattern.get_reference_region()
+    assert isinstance(pattern, SVpatterns.SVpatternInsertion)
+    assert pattern.inserted_sequence is None
+
+    # the invariants load_matched_pattern_and_consensus() asserts, restated here
+    # so that a regression names the broken invariant rather than a helper.
+    supporting_reads = set(pattern.get_supporting_reads())
+    assert 19 == len(supporting_reads)
+    assert supporting_reads <= consensus.get_used_readnames()
+    padding_left = consensus.consensus_padding.padding_size_left
+    assert (250, 280) == (
+        pattern.read_start - padding_left,
+        pattern.read_end - padding_left,
+    )
+    assert 530 == len(consensus.consensus_sequence)
+
+
+def test_add_consensus_sequences_sets_the_inserted_sequence():
+    """The insertion receives its inserted sequence from the consensus."""
+    pattern, consensus = load_matched_pattern_and_consensus()
+    expected = pattern.get_sequence_from_consensus(consensus=consensus)
+    assert 30 == len(expected)
+
+    processed = consensus_align.add_consensus_sequences_to_svPatterns(
+        consensus_objects={consensus.ID: consensus},
+        svPatterns=[pattern],
+    )
+
+    assert [pattern] == processed
+    assert expected == processed[0].get_sequence()
+    assert processed[0].get_sequence_complexity() is not None
+
+
+def test_add_consensus_sequences_keeps_patterns_without_a_consensus():
+    """A pattern whose consensus is not in the batch is passed through unchanged."""
+    pattern, _consensus = load_matched_pattern_and_consensus()
+
+    processed = consensus_align.add_consensus_sequences_to_svPatterns(
+        consensus_objects={},
+        svPatterns=[pattern],
+    )
+
+    assert [pattern] == processed
+    assert processed[0].get_sequence() is None
