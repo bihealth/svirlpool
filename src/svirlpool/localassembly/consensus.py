@@ -714,7 +714,7 @@ LAMASSEMBLE_MAX_INITIAL_MATCHES = 50
 #: one only when the layout of the previous one left reads unlinked (see
 #: lamassemble.LamassembleParams.m_fallback). In satellite arrays -m 50 makes
 #: LAST 6-45x slower than -m 10, which already links the reads there
-#: (experiments/time_limit/README.md, section 6.3).
+#: (82621f3:experiments/time_limit/README.md, section 6.3).
 _max_initial_matches: tuple[int, ...] = (LAMASSEMBLE_MAX_INITIAL_MATCHES,)
 
 
@@ -3770,7 +3770,7 @@ def private_tmp_dir(base: str | Path | None) -> Iterator[Path]:
     directory under `base` (None: $TMPDIR or the system default), removed at the
     end. One directory per process, never shared: on cephfs, consensus
     processes creating and removing their temporary files in one directory
-    spent most of their wall clock waiting (experiments/time_limit/README.md,
+    spent most of their wall clock waiting (82621f3:experiments/time_limit/README.md,
     section 6.1)."""
     path = tempfile.mkdtemp(prefix="svirlpool-consensus.", dir=base)
     outer_tempdir, outer_env = tempfile.tempdir, os.environ.get("TMPDIR")

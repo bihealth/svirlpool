@@ -371,7 +371,7 @@ def discordance(
 #: --phasing-sites tiered: the reference-site phasing is kept when it finds
 #: exactly two alleles, its groups are consistent at the SNV columns and the
 #: smaller group holds a fair share of the reads (fitted on the HG002 5% set,
-#: validated on a disjoint 30% set: experiments/consensus_perf/README.md)
+#: validated on a disjoint 30% set: 82621f3:experiments/consensus_perf/README.md)
 TIERED_MAX_DISCORDANCE = 0.02
 TIERED_MIN_GROUP_FRACTION = 0.3
 

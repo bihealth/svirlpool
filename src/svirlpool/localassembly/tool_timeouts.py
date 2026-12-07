@@ -200,7 +200,7 @@ def require_level(bp: int) -> None:
     """Send the container straight to the level an assembly of `bp` bp needs
     when that is above the current one. lamassemble's time grows with the
     square of its input: on the trio, the input bp predicted a timeout at the
-    first level with AUC 0.998 (experiments/time_limit/README.md, section 8).
+    first level with AUC 0.998 (82621f3:experiments/time_limit/README.md, section 8).
     A no-op at or above that level, at the last level and outside `watch()`."""
     if _hits is None or not _escalate:
         return

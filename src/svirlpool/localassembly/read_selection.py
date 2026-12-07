@@ -16,7 +16,7 @@ The k best crossing reads are kept, filled up with one-sided reads. Reads
 inside the CR only (short fragments, often of other copies) are dropped. A
 crowded CR without a crossing read cannot be spanned and is dropped.
 
-On the HG002 Q100 assembly (experiments/time_limit/README.md) the top crossing
+On the HG002 Q100 assembly (82621f3:experiments/time_limit/README.md) the top crossing
 reads of collapsed copies resolved the true allele in 50% of cases, the other
 crossing reads in 1%; the fragment reads of a pile-up all came from elsewhere.
 """

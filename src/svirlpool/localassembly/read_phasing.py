@@ -33,7 +33,7 @@ are excluded: a few of them share wrong bases often enough to pose as a
 haplotype.
 
 Validated on HG002 20x ONT (2004 containers; trio-derived read haplotypes as
-truth), see ``experiments/ava_phasing``.
+truth), see ``82621f3:experiments/ava_phasing``.
 """
 
 from __future__ import annotations
@@ -65,7 +65,7 @@ class PhasingParams:
     # not seeds. In a tandem repeat every copy in every read matches, the
     # anchors explode and chaining took up to minutes; masked, no container
     # needs more than a few seconds, and the phasing is slightly more
-    # accurate (experiments/consensus_perf/README.md).
+    # accurate (82621f3:experiments/consensus_perf/README.md).
     minimap_params: str = "-k15 -w5 -e0 -m100 -r2k -U15,20"
     # align every read pair once (--dual=no) and derive the other direction
     # by inverting the alignment: half the alignment work

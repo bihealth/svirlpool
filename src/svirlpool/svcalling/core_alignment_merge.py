@@ -22,7 +22,7 @@ This judges "same allele" by sequence, so
 
 Pairs that the alignment cannot judge (an SV without aligned flanks, cores that
 do not align) fall back to the existing pairwise rule. See
-``experiments/core_ava_merge/DESIGN.md``.
+``82621f3:experiments/core_ava_merge/DESIGN.md``.
 """
 
 from __future__ import annotations
