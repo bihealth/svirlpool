@@ -1,7 +1,5 @@
 # Svirlpool: structural variant detection from long read sequencing by local assembly
 
-Our [preprint](https://www.biorxiv.org/content/10.1101/2025.11.03.686231v1) is now on BioRXiv!
-
 <img src="media/illustration.png" align="right" alt="Svirlpool illustration" width="300" height="300">
 
 * **License:** MIT
@@ -23,14 +21,14 @@ Svirlpool obtains competitive results to leading methods like Sniffles on Genome
 
 ## Table of Contents
 
-1. [Installation](https://www.google.com/search?q=%23installation)
-    * [Option A: Docker or Singularity](https://www.google.com/search?q=%23option-a-docker-or-singularity)
-    * [Option B: From Source (Pixi)](https://www.google.com/search?q=%23option-b-from-source-pixi)
-2. [Quick Start (Example Data)](https://www.google.com/search?q=%23quick-start-example-data)
-3. [Workflow for Real Data](https://www.google.com/search?q=%23workflow-for-real-data)
-    * [I. Required Input Files](https://www.google.com/search?q=%23i-required-input-files)
-    * [II. Step-by-Step Execution](https://www.google.com/search?q=%23ii-step-by-step-execution)
-4. [Developer & Formatting Hints](https://www.google.com/search?q=%23developer--formatting-hints)
+1. [Installation](#installation)
+    * [Option A: Docker or Singularity](#option-a-docker-or-singularity)
+    * [Option B: From Source (Pixi)](#option-b-from-source-pixi)
+2. [Quick Start (Example Data)](#quick-start-example-data)
+3. [Workflow for Real Data](#workflow-for-real-data)
+    * [I. Required Input Files](#i-required-input-files)
+    * [II. Step-by-Step Execution](#ii-step-by-step-execution)
+4. [Developer & Formatting Hints](#developer--formatting-hints)
 
 ---
 
@@ -45,13 +43,16 @@ You can run Svirlpool either via pre-built containers or by installing from the 
 2. **Pull Image:**
 
 ```bash
-docker pull ghcr.io/bihealth/svirlpool:main
+docker pull ghcr.io/bihealth/svirlpool:latest
 ```
+
+`latest` is the most recent release. For reproducible runs, pin a release instead,
+e.g. `ghcr.io/bihealth/svirlpool:v0.3.0`; `main` is the current development build.
 
 3. **Singularity (Alternative):** If on an HPC, convert the image:
 
 ```bash
-singularity build svirlpool.sif docker://ghcr.io/bihealth/svirlpool:main
+singularity build svirlpool.sif docker://ghcr.io/bihealth/svirlpool:latest
 ```
 
 ### Option B: From Source (Pixi)
@@ -88,7 +89,7 @@ mkdir -p /tmp/workdir/result
 
 # Run using Docker (or replace with 'pixi run svirlpool ...')
 docker run --rm -v $(realpath .):/data -v /tmp/workdir/result:/tmp/workdir/result -w /data \
-    ghcr.io/bihealth/svirlpool:main \
+    ghcr.io/bihealth/svirlpool:latest \
     svirlpool run \
         --threads 1 --samplename muc1test --workdir /tmp/workdir/result \
         --output /tmp/workdir/result/svirltile.db \
@@ -104,7 +105,7 @@ docker run --rm -v $(realpath .):/data -v /tmp/workdir/result:/tmp/workdir/resul
 ```bash
 docker run \
     --rm -v $(realpath .):/data -v /tmp/workdir/result:/tmp/workdir/result -w /data \
-    ghcr.io/bihealth/svirlpool:main \
+    ghcr.io/bihealth/svirlpool:latest \
     svirlpool sv-calling \
         --threads 1 --reference examples/muc1/data/muc1.fa \
         --input /tmp/workdir/result/svirltile.db \
