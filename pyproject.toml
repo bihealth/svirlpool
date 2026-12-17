@@ -6,7 +6,7 @@ requires = ["hatchling"]
 name = "svirlpool"
 authors = [{ name = "Vinzenz May", email = "vinzenz.may@bih-charite.de" }]
 description = "Svirlpool: structural variant detection from long read sequencing by local assembly"
-version = "0.2.0"
+version = "0.3.0"
 readme = "README.md"
 keywords = ["bioinformatics"]
 license = "MIT"
@@ -161,7 +161,10 @@ hatch = ">=1.14.0"
 go-shfmt = "*"
 bedtools = "~=2.31"
 minimap2 = "~=2.28"
-lamassemble = "~=1.7.2"
+# lamassemble runs in-process (src/svirlpool/localassembly/lamassemble.py);
+# it needs only LAST and MAFFT (disttbfast is called as MAFFT 7.526 does)
+last = ">=1651"
+mafft = ">=7.526,<8"
 pysam = ">=0.23.3,<0.24"
 bcftools = "~=1.20"
 samtools = "~=1.20"
@@ -170,6 +173,7 @@ seqtk = "~=1.4"
 sortedcontainers = ">=2.4.0,<3"
 packaging = "<26.0"
 matplotlib-venn = ">=1.1.2,<2"
+mappy = ">=2.28"
 
 [tool.pixi.environments]
 default = { solve-group = "default" }

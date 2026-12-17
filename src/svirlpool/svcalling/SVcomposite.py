@@ -114,15 +114,6 @@ class SVcomposite:
         ) / sum(weights)
         return int(round(weighted_mean_size))
 
-    def get_size_populations(self) -> list[int]:
-        """Returns a list of sizes of distortion signals. Size is neg. for del and pos. for ins."""
-        return [
-            int(size)
-            for svp in self.svPatterns
-            if svp.size_distortions is not None
-            for size in svp.size_distortions.values()
-        ]
-
     # def get_most_supported_svPattern(self) -> SVpatterns.SVpatternType:
     #     """Get the SVpattern with the most supporting reads."""
     #     return max(self.svPatterns, key=lambda svp: len(svp.get_supporting_reads()))

@@ -1,7 +1,8 @@
 # This workflow is run as part of CI to test that they run through.
 #
-# The images are pushed to `ghcr.io` for each PR and branch.  The ones for
-# the releases are pushed in `release-please.yml`.
+# The images are pushed to `ghcr.io` for each PR and branch.  Pushing a
+# release tag `vX.Y.Z` pushes `ghcr.io/bihealth/svirlpool:vX.Y.Z` and `:latest`;
+# Apptainer/Singularity users build from that image.
 name: Docker Build
 
 on:
@@ -50,6 +51,7 @@ jobs:
             type=schedule
             type=ref,event=branch
             type=ref,event=tag
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
             type=ref,event=pr
             type=sha
 

@@ -18,15 +18,21 @@
 # 1. Parse genotypes to count ref (0) and alt (non-0) alleles
 # 2. Check if parents can collectively provide the child's alleles
 #
-# For diploid (CN=2):
-#   - Child 0/0: Always possible from any parents
-#   - Child 0/1: At least one parent must have an alt allele
-#   - Child 1/1: Both parents must have at least one alt allele each
+# For diploid (CN=2), one allele from each parent (check_inheritance):
+#   - Child 0/0: each parent must carry a ref allele (a 1/1 parent violates)
+#   - Child 0/1: one parent transmits an alt, the other a ref
+#   - Child 1/1: both parents must carry an alt allele
 #
-# For hemizygous (CN=1):
-#   - Child inherits from mother only (e.g., X chromosome in males)
-#   - Child 0: Mother can be any genotype
-#   - Child 1: Mother must have at least one alt (0/1, 1/1, or 1)
+# For haploid (CN=1) on an autosome: the one allele from either parent.
+#
+# Sex chromosomes, outside the PARs (child's sex from the PED, PARs from the
+# build of the VCF's chrX contig), whatever ploidy the caller wrote:
+#   - son, X: his alleles must be among his mother's
+#   - son, Y: his alleles must be among his father's
+#   - daughter, X: the diploid rule (her father's single X is his alleles)
+#
+# --legacy-lenient-inheritance restores the earlier rules: child 0/0 always
+# consistent, haploid child mother-only on every chromosome, no sex handling.
 #
 # For higher CN (3-4):
 #   - Conservative check: parents must collectively have enough alt alleles
@@ -39,6 +45,29 @@
 # - incomplete: One parent missing, but could be consistent
 # - missing: Child genotype missing or both parents missing
 # - uncertain: Complex CN patterns requiring manual review
+# - non_informative: every trio member was observed and none carries an alt
+# - no_call: at least one trio member was not observed at all (./.)
+#
+# no_call vs. non_informative
+# ---------------------------
+# These are different claims and are kept apart deliberately.  "Nobody in the
+# trio carries this variant" is an observation; "somebody in the trio was not
+# observed" is the absence of one.  Folding the second into the first -- which
+# is what treating `./.` as `0/0` does -- scores a technical dropout as a
+# correctly inherited genotype whenever it lands in the child, and as a
+# Mendelian violation whenever it lands in a parent of a carrier child.
+#
+# Consequently:
+#
+# - a trio containing any no-call is reported as `no_call` and is excluded from
+#   the consistent/inconsistent denominator, so the headline consistency figure
+#   means "among trios in which all three genotypes were observed, how many obey
+#   Mendelian inheritance";
+# - the no-call rate is reported alongside it (`no_call` / all evaluated trios)
+#   so the headline cannot be improved by calling nothing;
+# - the pre-v0.3 reading, in which `./.` was counted as an observed homozygous
+#   reference, stays reachable via `--legacy-missing-as-reference` so that
+#   previously published numbers can be reproduced exactly.
 
 import argparse
 import json
@@ -64,41 +93,78 @@ def parse_variant(variant):
 
 
 # %%
-def parse_genotype(gt_string: str) -> tuple[int, int, int]:
+# Allele separators recognised in a GT field.  "|" marks a phased genotype and
+# is as much a separator as "/"; reading "0|1" as a single allele made every
+# phased heterozygote look like a hemizygous alt.
+_ALLELE_SEPARATORS = ("/", "|")
+
+
+def _split_alleles(gt_string: str) -> list[str]:
+    """Split a GT field into its alleles on either separator."""
+    normalised = gt_string.replace("|", "/")
+    return normalised.split("/")
+
+
+def parse_genotype(
+    gt_string: str | None, missing_as_reference: bool = False
+) -> tuple[int, int, int]:
     """
-    Parse genotype string to count alleles.
+    Parse a genotype string into observed allele counts.
 
-    Treats missing genotypes (./.) as homozygous reference (0/0).
+    Returns: (n_ref_alleles, n_alt_alleles, ploidy)
 
-    Returns: (n_ref_alleles, n_alt_alleles, total_copies)
+    For an observed genotype ``n_ref + n_alt == ploidy``.  A **no-call** is
+    reported as ``(0, 0, ploidy)``: no reference alleles were observed and no
+    alternate alleles were observed either.  That state is unreachable for an
+    observed genotype, so :func:`is_no_call` can recognise it without a fourth
+    tuple element, and a no-call cannot be mistaken for a homozygous reference
+    call the way ``(ploidy, 0, ploidy)`` was.
+
+    A genotype in which *any* allele is missing (``0/.``) is a no-call: half an
+    observation cannot support a Mendelian determination.  ``None`` -- which is
+    what vcfpy decodes a bare ``.`` GT field into -- and the empty string are
+    no-calls too.
+
+    Args:
+        gt_string: the raw GT field, or None when the field is absent.
+        missing_as_reference: reproduce the pre-v0.3 reading, in which a missing
+            genotype was counted as an observed homozygous reference.  Only for
+            reproducing previously published numbers; see
+            ``--legacy-missing-as-reference``.
 
     Examples:
         "0" → (1, 0, 1)         # hemizygous ref
         "1" → (0, 1, 1)         # hemizygous alt
         "0/0" → (2, 0, 2)       # homozygous ref
         "0/1" → (1, 1, 2)       # heterozygous
+        "0|1" → (1, 1, 2)       # phased heterozygous
         "1/1" → (0, 2, 2)       # homozygous alt
+        "0/0/0" → (3, 0, 3)     # triploid ref (copy number 3)
         "0/0/1" → (2, 1, 3)     # triploid with 1 alt
-        "0/1/1" → (1, 2, 3)     # triploid with 2 alts
         "0/1/1/1" → (1, 3, 4)   # tetraploid with 3 alts
-        "./." → (2, 0, 2)       # missing, treated as homozygous ref
-        "." → (1, 0, 1)         # missing hemizygous, treated as ref
+        "1/2" → (0, 2, 2)       # any non-zero allele index counts as alt
+        "./." → (0, 0, 2)       # no-call, diploid
+        "." / None → (0, 0, 1)  # no-call, hemizygous
+        "0/." → (0, 0, 2)       # partial no-call
     """
-    # Handle missing genotypes by treating them as reference
-    if "." in gt_string:
-        # Count the number of alleles (by counting slashes + 1, or 1 if no slash)
-        if "/" in gt_string:
-            n_alleles = gt_string.count("/") + 1
-        else:
-            n_alleles = 1
-        # Treat missing as all reference alleles
-        return (n_alleles, 0, n_alleles)
+    if gt_string is None or gt_string == "":
+        # vcfpy decodes an absent GT field as None.  Nothing was observed.
+        return (0, 0, 1) if missing_as_reference is False else (1, 0, 1)
 
-    # Handle both hemizygous (no slash) and multi-allelic (with slash)
-    if "/" in gt_string:
-        alleles = gt_string.split("/")
-    else:
-        alleles = [gt_string]
+    if "." in gt_string:
+        n_alleles = 1
+        for separator in _ALLELE_SEPARATORS:
+            if separator in gt_string:
+                n_alleles = len(_split_alleles(gt_string))
+                break
+        if missing_as_reference:
+            # Pre-v0.3 behaviour: a missing genotype was counted as an observed
+            # homozygous reference call.
+            return (n_alleles, 0, n_alleles)
+        # No information: neither reference nor alternate alleles were observed.
+        return (0, 0, n_alleles)
+
+    alleles = _split_alleles(gt_string)
 
     # Count reference (0) and alt (non-0) alleles
     n_ref = alleles.count("0")
@@ -107,6 +173,16 @@ def parse_genotype(gt_string: str) -> tuple[int, int, int]:
     total = len(alleles)
 
     return (n_ref, n_alt, total)
+
+
+def is_no_call(parsed_genotype: tuple[int, int, int]) -> bool:
+    """True when :func:`parse_genotype` reported "nothing was observed".
+
+    An observed genotype always accounts for every copy -- ``n_ref + n_alt ==
+    ploidy`` -- so zero of both is only ever produced by a missing genotype.
+    """
+    n_ref, n_alt, _ = parsed_genotype
+    return n_ref == 0 and n_alt == 0
 
 
 # %%
@@ -226,6 +302,159 @@ def check_higher_cn_inheritance(
         return "inconsistent"
 
 
+# %%
+# Sex chromosomes
+# ---------------
+# Outside the pseudo-autosomal regions (PARs) a son carries one X, from his
+# mother, and one Y, from his father; a daughter carries her father's only X and
+# one of her mother's.  Callers do not reliably write haploid genotypes there
+# (sniffles writes diploid ones everywhere; svirlpool follows a copy-number
+# track), so the written ploidy cannot decide which rule applies -- the child's
+# sex from the pedigree and the position relative to the PARs do.
+
+SEX_MALE = 1
+SEX_FEMALE = 2
+
+# 0-based half-open PAR intervals per build.  GRCh38/GRCh37: Genome Reference
+# Consortium; CHM13: T2T chm13v2.0_PAR.bed.
+_PARS: dict[str, dict[str, tuple[tuple[int, int], ...]]] = {
+    "GRCh38": {
+        "X": ((10_000, 2_781_479), (155_701_382, 156_030_895)),
+        "Y": ((10_000, 2_781_479), (56_887_902, 57_217_415)),
+    },
+    "GRCh37": {
+        "X": ((60_000, 2_699_520), (154_931_043, 155_260_560)),
+        "Y": ((10_000, 2_649_520), (59_034_049, 59_363_566)),
+    },
+    "CHM13": {
+        "X": ((0, 2_394_410), (153_925_834, 154_259_566)),
+        "Y": ((0, 2_458_320), (62_122_809, 62_460_029)),
+    },
+}
+# chrX length identifies the build from a VCF header's contig lines.
+_CHRX_LENGTH_TO_BUILD = {
+    156_040_895: "GRCh38",
+    155_270_560: "GRCh37",
+    154_259_566: "CHM13",
+}
+
+
+def _sex_chromosome_name(chrom: str) -> str | None:
+    """'X' or 'Y' for a sex chromosome (with or without 'chr'), else None."""
+    name = chrom[3:] if chrom.lower().startswith("chr") else chrom
+    return name.upper() if name.upper() in ("X", "Y") else None
+
+
+class SexChromosomes:
+    """Which part of the genome a position is in: autosome-like, X or Y.
+
+    PARs count as autosome-like.  Without a known build there are no PARs to
+    exclude, and the whole of X and Y is treated as sex-linked.
+    """
+
+    def __init__(self, build: str | None):
+        if build is not None and build not in _PARS:
+            raise ValueError(f"unknown build {build!r}; known: {sorted(_PARS)}")
+        self.build = build
+        self.pars = _PARS.get(build, {}) if build else {}
+
+    def region(self, chrom: str, pos: int) -> str:
+        """'autosome', 'X' or 'Y' for a 1-based VCF position."""
+        name = _sex_chromosome_name(chrom)
+        if name is None:
+            return "autosome"
+        if any(start < pos <= end for start, end in self.pars.get(name, ())):
+            return "autosome"
+        return name
+
+
+def detect_sex_chromosomes(path_vcf: PosixPath) -> SexChromosomes:
+    """The build of *path_vcf*, from the length of its chrX contig line."""
+    reader = vcfpy.Reader.from_path(str(path_vcf))
+    try:
+        for line in reader.header.get_lines("contig"):
+            if _sex_chromosome_name(line.id) == "X":
+                length = int(line.length or 0)
+                build = _CHRX_LENGTH_TO_BUILD.get(length)
+                if build is None:
+                    log.warning(
+                        f"chrX length {length} matches no known build; "
+                        "X and Y are scored as sex-linked without PARs"
+                    )
+                return SexChromosomes(build)
+    finally:
+        reader.close()
+    log.warning(
+        f"{path_vcf} has no chrX contig line; X and Y are scored as sex-linked "
+        "without PARs"
+    )
+    return SexChromosomes(None)
+
+
+def _alleles(person: tuple[int, int, int]) -> set[int]:
+    """The alleles (0 = ref, 1 = alt) a person carries, hence can transmit."""
+    n_ref, n_alt, _ = person
+    return ({0} if n_ref > 0 else set()) | ({1} if n_alt > 0 else set())
+
+
+def check_inheritance(
+    child: tuple[int, int, int],
+    father: tuple[int, int, int],
+    mother: tuple[int, int, int],
+    region: str = "autosome",
+    child_sex: int | None = None,
+) -> str:
+    """Can the parents' alleles produce the child's genotype?
+
+    Every allele of the child must come from the parent that transmits it:
+
+    - son, non-PAR X: his alleles from his mother's;
+    - son, non-PAR Y: his alleles from his father's;
+    - otherwise (autosomes, PARs, a daughter's X, a child of unknown sex):
+      a diploid child needs one allele from each parent, so a child 0/0 with a
+      1/1 parent is a violation just like a child 1/1 with a 0/0 parent; a
+      haploid child (copy number 1) carries one allele from either parent;
+      copy number 3 or more uses :func:`check_higher_cn_inheritance`.
+
+    Returns "consistent", "inconsistent" or "uncertain" (a daughter's Y).
+    """
+    child_alleles = _alleles(child)
+    father_alleles = _alleles(father)
+    mother_alleles = _alleles(mother)
+    if region == "X" and child_sex == SEX_MALE:
+        return "consistent" if child_alleles <= mother_alleles else "inconsistent"
+    if region == "Y" and child_sex == SEX_MALE:
+        return "consistent" if child_alleles <= father_alleles else "inconsistent"
+    if region == "Y" and child_sex == SEX_FEMALE:
+        return "uncertain"
+    _, child_n_alt, child_ploidy = child
+    if child_ploidy == 1:
+        return (
+            "consistent"
+            if child_alleles <= (father_alleles | mother_alleles)
+            else "inconsistent"
+        )
+    if child_ploidy == 2:
+        possible = any(
+            a + b == child_n_alt for a in father_alleles for b in mother_alleles
+        )
+        return "consistent" if possible else "inconsistent"
+    if child_ploidy in (3, 4):
+        return check_higher_cn_inheritance(child_n_alt, child_ploidy, father, mother)
+    return "uncertain"
+
+
+def _relevant_members(
+    region: str, child_sex: int | None
+) -> tuple[bool, bool]:
+    """(father, mother) relevance for the informativeness of a trio."""
+    if region == "X" and child_sex == SEX_MALE:
+        return False, True
+    if region == "Y" and child_sex == SEX_MALE:
+        return True, False
+    return True, True
+
+
 # define an enum for gt inheritance status: consistent, inconsistent, missing
 class GTInheritanceStatus(Enum):
     missing = 0
@@ -233,7 +462,8 @@ class GTInheritanceStatus(Enum):
     incomplete = 2
     inconsistent = 3
     uncertain = 4  # For complex CN cases that need manual review
-    non_informative = 5  # No one in trio has a variant (all 0 or missing)
+    non_informative = 5  # Every trio member observed, none carries an alt
+    no_call = 6  # At least one trio member was not observed at all (./.)
 
 
 # %%
@@ -243,12 +473,14 @@ def is_trio_informative(
     mother: tuple[int, int, int],
 ) -> bool:
     """
-    Check if a trio has at least one member with an alternate allele.
+    Check if a trio has at least one member with an *observed* alternate allele.
 
-    Returns False if all members are homozygous reference (n_alt = 0).
+    Returns False if no member carries an alt allele (n_alt = 0 for all three).
 
-    This filters out non-informative variants where the entire trio
-    is either ./. or 0/0 or any combination of missing/reference.
+    A no-call carries no observed alt allele either, so it cannot make a trio
+    informative.  Callers must therefore test for a no-call *before* calling
+    this, or a dropout will be filed as "nobody carries the variant"; see
+    :func:`is_variant_inconsistent`.
 
     Args:
         child: Parsed child genotype (n_ref, n_alt, cn)
@@ -270,10 +502,21 @@ def is_trio_informative(
 
 # %%
 def is_variant_inconsistent(
-    variant: vcfpy.Record, names_trio: list[str] | None = None
+    variant: vcfpy.Record,
+    names_trio: list[str] | None = None,
+    missing_as_reference: bool = False,
+    child_sex: int | None = None,
+    sex_chromosomes: SexChromosomes | None = None,
+    legacy_inheritance: bool = False,
 ) -> GTInheritanceStatus:
     """
     Check Mendelian consistency for a variant across all copy numbers (CN 0-4+).
+
+    The rule is :func:`check_inheritance`: the sex-linked rules apply to a child
+    of known sex (*child_sex*, PED coding 1 = male, 2 = female) outside the
+    PARs of *sex_chromosomes* (no PARs when it is None).  *legacy_inheritance*
+    restores the pre-2026-10 rules (a child 0/0 always consistent, a haploid
+    child scored mother-only everywhere) to reproduce earlier numbers.
 
     Uses generalized allele counting approach that works for:
     - Hemizygous (CN=1): e.g., "0" or "1"
@@ -281,9 +524,19 @@ def is_variant_inconsistent(
     - Triploid (CN=3): e.g., "0/0/1", "0/1/1", "1/1/1"
     - Tetraploid (CN=4): e.g., "0/0/0/1", "0/0/1/1", etc.
 
+    A trio in which any member was not observed is reported as
+    ``GTInheritanceStatus.no_call``: the inheritance of an allele that was never
+    seen is not determinable, and calling it either way is a claim the data does
+    not support.  The check precedes the informativeness test, because a
+    dropout is not the same observation as "nobody in this trio carries it".
+
     Args:
         variant: VCF record
         names_trio: List of [child, father, mother] sample names
+        missing_as_reference: reproduce the pre-v0.3 reading in which ``./.``
+            counted as an observed homozygous reference, so that previously
+            published numbers can be reproduced.  ``no_call`` is never returned
+            under this flag.
 
     Returns:
         GTInheritanceStatus enum value
@@ -311,10 +564,39 @@ def is_variant_inconsistent(
         gt_mother = variant.calls[2].data["GT"]
 
     # Parse genotypes to allele counts
-    child = parse_genotype(gt_son)
-    father = parse_genotype(gt_father)
-    mother = parse_genotype(gt_mother)
+    child = parse_genotype(gt_son, missing_as_reference=missing_as_reference)
+    father = parse_genotype(gt_father, missing_as_reference=missing_as_reference)
+    mother = parse_genotype(gt_mother, missing_as_reference=missing_as_reference)
 
+    # A member that was not observed makes the trio undeterminable.  This is
+    # checked before informativeness: a no-call carries no alt allele, so it
+    # would otherwise be filed as "nobody in the trio carries the variant".
+    if any(is_no_call(person) for person in (child, father, mother)):
+        return GTInheritanceStatus.no_call
+
+    if not legacy_inheritance:
+        region = (sex_chromosomes or SexChromosomes(None)).region(
+            variant.CHROM, variant.POS
+        )
+        # A parent who transmits nothing to the child at this position (the
+        # father on a son's X, the mother on his Y) cannot make it informative.
+        father_counts, mother_counts = _relevant_members(region, child_sex)
+        no_alleles = (0, 0, 0)
+        if not is_trio_informative(
+            child,
+            father if father_counts else no_alleles,
+            mother if mother_counts else no_alleles,
+        ):
+            return GTInheritanceStatus.non_informative
+        status = check_inheritance(child, father, mother, region, child_sex)
+        return {
+            "consistent": GTInheritanceStatus.consistent,
+            "inconsistent": GTInheritanceStatus.inconsistent,
+            "uncertain": GTInheritanceStatus.uncertain,
+        }[status]
+
+    # Pre-2026-10 rules (--legacy-lenient-inheritance): a child 0/0 is always
+    # consistent and a haploid child GT is scored mother-only on any chromosome.
     # Check if trio is informative (at least one member has variant)
     if not is_trio_informative(child, father, mother):
         return GTInheritanceStatus.non_informative
@@ -414,6 +696,19 @@ def parse_ped(path_ped: PosixPath) -> dict[str, tuple[str, str, str]]:
     return dict_ped
 
 
+def parse_ped_sexes(path_ped: PosixPath) -> dict[str, int | None]:
+    """Sample -> sex from the PED sex column (1 male, 2 female, else None)."""
+    check_ped(path_ped)
+    sexes: dict[str, int | None] = {}
+    with open(path_ped, "r") as f:
+        for line in f:
+            fields = line.strip().split("\t")
+            sexes[fields[1]] = (
+                int(fields[4]) if fields[4] in (str(SEX_MALE), str(SEX_FEMALE)) else None
+            )
+    return sexes
+
+
 def parse_variants(path_vcf: PosixPath, passonly: bool = False) -> list[vcfpy.Record]:
     reader = vcfpy.Reader.from_path(path_vcf)
     if passonly:
@@ -451,7 +746,21 @@ def extract_variant_features(variant: vcfpy.Record) -> str:
     return f"{svlen},{svtype},{precision}"
 
 
+# Statuses that are not Mendelian verdicts and are therefore kept out of the
+# consistent/inconsistent denominator.  `no_call` joins the two pre-existing
+# members: the headline consistency figure means "among trios in which all
+# three genotypes were observed and at least one carries the variant, how many
+# obey Mendelian inheritance".
+_NOT_A_VERDICT: frozenset[GTInheritanceStatus] = frozenset({
+    GTInheritanceStatus.uncertain,
+    GTInheritanceStatus.non_informative,
+    GTInheritanceStatus.no_call,
+})
+
+
 def _empty_status_dict() -> dict[GTInheritanceStatus, int]:
+    # Explicit order: the historical row order of every emitted table, with
+    # no_call appended so existing outputs keep their shape.
     return {
         GTInheritanceStatus.consistent: 0,
         GTInheritanceStatus.inconsistent: 0,
@@ -459,7 +768,28 @@ def _empty_status_dict() -> dict[GTInheritanceStatus, int]:
         GTInheritanceStatus.incomplete: 0,
         GTInheritanceStatus.uncertain: 0,
         GTInheritanceStatus.non_informative: 0,
+        GTInheritanceStatus.no_call: 0,
     }
+
+
+def n_informative_trios(dict_stats: dict[GTInheritanceStatus, int]) -> int:
+    """Number of trios that received an actual Mendelian verdict."""
+    return sum(
+        count for status, count in dict_stats.items() if status not in _NOT_A_VERDICT
+    )
+
+
+def no_call_rate(dict_stats: dict[GTInheritanceStatus, int]) -> float:
+    """Fraction of *all* evaluated trios in which somebody was not observed.
+
+    Reported next to the consistency figure on purpose.  Excluding no-calls
+    from the consistency denominator is only honest if the size of that
+    exclusion is visible: otherwise the metric can be improved by calling less.
+    """
+    n_total = sum(dict_stats.values())
+    if n_total == 0:
+        return 0.0
+    return dict_stats.get(GTInheritanceStatus.no_call, 0) / n_total
 
 
 # Size stratification bins: (low_inclusive, high_exclusive, label)
@@ -523,6 +853,10 @@ def variants_consistency_stats(
     regions: dict[str, IntervalTree] | None = None,
     svtypes: set[str] | None = None,
     size_stratification: bool = True,
+    missing_as_reference: bool = False,
+    child_sex: int | None = None,
+    sex_chromosomes: SexChromosomes | None = None,
+    legacy_inheritance: bool = False,
 ) -> tuple[
     dict[str, dict[GTInheritanceStatus, int]],
     dict[str, dict[str, dict[GTInheritanceStatus, int]]] | None,
@@ -540,6 +874,10 @@ def variants_consistency_stats(
         regions: Optional IntervalTree dict for region filtering
         svtypes: Optional set of SVTYPEs to include. If None, all SVTYPEs are included.
         size_stratification: If True, also return counts stratified by size bin (BNDs excluded).
+        missing_as_reference: reproduce the pre-v0.3 reading of ``./.``; see
+            ``--legacy-missing-as-reference``.
+        child_sex, sex_chromosomes, legacy_inheritance: see
+            :func:`is_variant_inconsistent`.
 
     Returns:
         Tuple of:
@@ -574,7 +912,14 @@ def variants_consistency_stats(
                     svlen = svlen[0]
                 if abs(int(svlen)) < min_size:
                     continue
-            status = is_variant_inconsistent(variant=variant, names_trio=names_trio)
+            status = is_variant_inconsistent(
+                variant=variant,
+                names_trio=names_trio,
+                missing_as_reference=missing_as_reference,
+                child_sex=child_sex,
+                sex_chromosomes=sex_chromosomes,
+                legacy_inheritance=legacy_inheritance,
+            )
             dict_stats["all"][status] += 1
             if svtype not in dict_stats:
                 dict_stats[svtype] = _empty_status_dict()
@@ -611,23 +956,22 @@ def _status_dict_to_lines(
 ) -> str:
     """Format a single GTInheritanceStatus → count dict as indented lines."""
     n_total = sum(dict_stats.values())
-    n_informative = sum(
-        count
-        for status, count in dict_stats.items()
-        if status
-        not in (GTInheritanceStatus.uncertain, GTInheritanceStatus.non_informative)
-    )
+    n_informative = n_informative_trios(dict_stats)
     lines = f"{indent}- total: {n_total:,}\n"
     for status in dict_stats:
         count = dict_stats[status]
-        if status in (
-            GTInheritanceStatus.uncertain,
-            GTInheritanceStatus.non_informative,
-        ):
+        if status is GTInheritanceStatus.no_call:
+            # Percentage of *all* evaluated trios, not of the verdict
+            # denominator, which no-calls are deliberately outside of.
+            pct = count / n_total if n_total > 0 else 0
+            lines += f"{indent}- {status.name}: {count:,}; {pct:.2%} of total\n"
+        elif status in _NOT_A_VERDICT:
             lines += f"{indent}- {status.name}: {count:,}\n"
         else:
             pct = count / n_informative if n_informative > 0 else 0
             lines += f"{indent}- {status.name}: {count:,}; {pct:.2%}\n"
+    lines += f"{indent}- informative (consistency denominator): {n_informative:,}\n"
+    lines += f"{indent}- no_call_rate: {no_call_rate(dict_stats):.2%}\n"
     return lines
 
 
@@ -682,44 +1026,58 @@ def all_dict_stats_to_tsv(
     all_size_dict_stats: dict[str, dict[str, dict[str, dict[GTInheritanceStatus, int]]]]
     | None = None,
 ) -> None:
-    """Write stratified stats to a TSV with columns: sample, svtype, [size_bin,] status, count, percentage."""
+    """Write stratified stats to a TSV.
+
+    Columns: sample, svtype, [size_bin,] status, count, percentage, denominator.
+
+    ``denominator`` names what ``percentage`` is a fraction of, because the two
+    are not the same for every row:
+
+    - ``informative`` -- consistent / inconsistent / incomplete / missing, as a
+      fraction of the trios that received a Mendelian verdict;
+    - ``total`` -- ``no_call``, as a fraction of *all* evaluated trios, i.e. the
+      no-call rate;
+    - ``NA`` -- uncertain / non_informative, which are not rates.
+    """
+
+    def _percentage_and_denominator(
+        status: GTInheritanceStatus, count: int, n_informative: int, n_total: int
+    ) -> tuple[str, str]:
+        if status is GTInheritanceStatus.no_call:
+            return (str(count / n_total if n_total > 0 else 0), "total")
+        if status in _NOT_A_VERDICT:
+            return ("NA", "NA")
+        return (str(count / n_informative if n_informative > 0 else 0), "informative")
+
     with open(path_tsv, "w") as f:
         if all_size_dict_stats is not None:
-            print("sample\tsvtype\tsize_bin\tstatus\tcount\tpercentage", file=f)
+            print(
+                "sample\tsvtype\tsize_bin\tstatus\tcount\tpercentage\tdenominator",
+                file=f,
+            )
         else:
-            print("sample\tsvtype\tstatus\tcount\tpercentage", file=f)
+            print("sample\tsvtype\tstatus\tcount\tpercentage\tdenominator", file=f)
         for sample, svtype_stats in all_dict_stats.items():
             svtype_keys = ["all"] + sorted(k for k in svtype_stats if k != "all")
             for svtype in svtype_keys:
                 dict_stats = svtype_stats[svtype]
-                n_informative = sum(
-                    count
-                    for status, count in dict_stats.items()
-                    if status
-                    not in (
-                        GTInheritanceStatus.uncertain,
-                        GTInheritanceStatus.non_informative,
-                    )
-                )
+                n_informative = n_informative_trios(dict_stats)
+                n_total = sum(dict_stats.values())
                 for status in dict_stats:
                     count = dict_stats[status]
-                    if status in (
-                        GTInheritanceStatus.uncertain,
-                        GTInheritanceStatus.non_informative,
-                    ):
-                        percentage_str = "NA"
-                    else:
-                        percentage_str = str(
-                            count / n_informative if n_informative > 0 else 0
-                        )
+                    percentage_str, denominator = _percentage_and_denominator(
+                        status, count, n_informative, n_total
+                    )
                     if all_size_dict_stats is not None:
                         print(
-                            f"{sample}\t{svtype}\tall\t{status.name}\t{count}\t{percentage_str}",
+                            f"{sample}\t{svtype}\tall\t{status.name}\t{count}"
+                            f"\t{percentage_str}\t{denominator}",
                             file=f,
                         )
                     else:
                         print(
-                            f"{sample}\t{svtype}\t{status.name}\t{count}\t{percentage_str}",
+                            f"{sample}\t{svtype}\t{status.name}\t{count}"
+                            f"\t{percentage_str}\t{denominator}",
                             file=f,
                         )
                 # Size-stratified rows
@@ -728,28 +1086,16 @@ def all_dict_stats_to_tsv(
                     if svtype in size_stats_sample:
                         for bin_label in SIZE_BIN_LABELS:
                             bin_stats = size_stats_sample[svtype][bin_label]
-                            n_inf = sum(
-                                c
-                                for s, c in bin_stats.items()
-                                if s
-                                not in (
-                                    GTInheritanceStatus.uncertain,
-                                    GTInheritanceStatus.non_informative,
-                                )
-                            )
+                            n_inf = n_informative_trios(bin_stats)
+                            n_bin_total = sum(bin_stats.values())
                             for status in bin_stats:
                                 count = bin_stats[status]
-                                pct_str = (
-                                    "NA"
-                                    if status
-                                    in (
-                                        GTInheritanceStatus.uncertain,
-                                        GTInheritanceStatus.non_informative,
-                                    )
-                                    else str(count / n_inf if n_inf > 0 else 0)
+                                pct_str, denominator = _percentage_and_denominator(
+                                    status, count, n_inf, n_bin_total
                                 )
                                 print(
-                                    f"{sample}\t{svtype}\t{bin_label}\t{status.name}\t{count}\t{pct_str}",
+                                    f"{sample}\t{svtype}\t{bin_label}\t{status.name}"
+                                    f"\t{count}\t{pct_str}\t{denominator}",
                                     file=f,
                                 )
 
@@ -835,6 +1181,45 @@ def all_dict_stats_to_latex(
                         print(f"  & & & {bp_cells} \\\\", file=f)
 
 
+def _status_dict_to_json_entry(d: dict[GTInheritanceStatus, int]) -> dict:
+    """One JSON object per stratum: per-status counts plus the no-call rate.
+
+    Each status carries the ``denominator`` its ``percentage`` is taken over,
+    so a reader never has to guess whether a number is a share of the verdicts
+    or of every evaluated trio.
+    """
+    n_informative = n_informative_trios(d)
+    n_total = sum(d.values())
+    entry: dict = {}
+    for status, count in d.items():
+        if status is GTInheritanceStatus.no_call:
+            entry[status.name] = {
+                "count": count,
+                "percentage": count / n_total if n_total > 0 else 0,
+                "denominator": "total",
+            }
+        elif status in _NOT_A_VERDICT:
+            entry[status.name] = {
+                "count": count,
+                "percentage": None,
+                "denominator": None,
+            }
+        else:
+            entry[status.name] = {
+                "count": count,
+                "percentage": count / n_informative if n_informative > 0 else 0,
+                "denominator": "informative",
+            }
+    # Grouped under "summary" so the rest of the object stays a clean
+    # status -> {count, percentage, denominator} map.
+    entry["summary"] = {
+        "total": n_total,
+        "informative": n_informative,
+        "no_call_rate": no_call_rate(d),
+    }
+    return entry
+
+
 def all_dict_stats_to_json(
     all_dict_stats: dict[str, dict[str, dict[GTInheritanceStatus, int]]],
     path_json: PosixPath,
@@ -848,27 +1233,7 @@ def all_dict_stats_to_json(
         svtype_keys = _sort_svtype_keys(svtype_stats.keys())
         for svtype in svtype_keys:
             d = svtype_stats[svtype]
-            n_informative = sum(
-                c
-                for s, c in d.items()
-                if s
-                not in (
-                    GTInheritanceStatus.uncertain,
-                    GTInheritanceStatus.non_informative,
-                )
-            )
-            entry: dict = {}
-            for status, count in d.items():
-                if status in (
-                    GTInheritanceStatus.uncertain,
-                    GTInheritanceStatus.non_informative,
-                ):
-                    entry[status.name] = {"count": count, "percentage": None}
-                else:
-                    entry[status.name] = {
-                        "count": count,
-                        "percentage": count / n_informative if n_informative > 0 else 0,
-                    }
+            entry = _status_dict_to_json_entry(d)
             sample_obj[svtype] = entry
             # Size-stratified sub-entries
             if (
@@ -879,28 +1244,7 @@ def all_dict_stats_to_json(
                 size_entry: dict = {}
                 for bin_label in SIZE_BIN_LABELS:
                     bin_d = all_size_dict_stats[sample][svtype][bin_label]
-                    n_inf = sum(
-                        c
-                        for s, c in bin_d.items()
-                        if s
-                        not in (
-                            GTInheritanceStatus.uncertain,
-                            GTInheritanceStatus.non_informative,
-                        )
-                    )
-                    bin_obj: dict = {}
-                    for status, count in bin_d.items():
-                        if status in (
-                            GTInheritanceStatus.uncertain,
-                            GTInheritanceStatus.non_informative,
-                        ):
-                            bin_obj[status.name] = {"count": count, "percentage": None}
-                        else:
-                            bin_obj[status.name] = {
-                                "count": count,
-                                "percentage": count / n_inf if n_inf > 0 else 0,
-                            }
-                    size_entry[bin_label] = bin_obj
+                    size_entry[bin_label] = _status_dict_to_json_entry(bin_d)
                 sample_obj[f"{svtype}_by_size"] = size_entry
         out[sample] = sample_obj
     with open(path_json, "w") as f:
@@ -918,6 +1262,7 @@ _STACK_ORDER = [
     GTInheritanceStatus.missing,
     GTInheritanceStatus.uncertain,
     GTInheritanceStatus.non_informative,
+    GTInheritanceStatus.no_call,
 ]
 
 _STATUS_HATCH = {
@@ -927,6 +1272,7 @@ _STATUS_HATCH = {
     GTInheritanceStatus.missing: "|||",
     GTInheritanceStatus.uncertain: "xxx",
     GTInheritanceStatus.non_informative: "...",
+    GTInheritanceStatus.no_call: "\\\\\\",
 }
 
 _STATUS_LABEL = {
@@ -936,6 +1282,7 @@ _STATUS_LABEL = {
     GTInheritanceStatus.missing: "missing",
     GTInheritanceStatus.uncertain: "uncertain",
     GTInheritanceStatus.non_informative: "non-informative",
+    GTInheritanceStatus.no_call: "no-call",
 }
 
 _SVTYPE_MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*"]
@@ -975,12 +1322,13 @@ def _darken_color(rgba, amount=0.3):
 
 
 def _consistency_rate(status_dict: dict[GTInheritanceStatus, int]) -> float:
+    """Consistency over fully observed, informative trios, as a percentage.
+
+    No-calls are outside the denominator; :func:`no_call_rate` reports how large
+    that exclusion is.
+    """
     n_cons = status_dict.get(GTInheritanceStatus.consistent, 0)
-    n_inf = sum(
-        c
-        for s, c in status_dict.items()
-        if s not in (GTInheritanceStatus.uncertain, GTInheritanceStatus.non_informative)
-    )
+    n_inf = n_informative_trios(status_dict)
     return n_cons / n_inf * 100 if n_inf > 0 else float("nan")
 
 
@@ -1278,6 +1626,8 @@ def annotate_vcf_with_mendelian_consistency(
     min_size: int = 0,
     regions: dict[str, IntervalTree] | None = None,
     svtypes: set[str] | None = None,
+    missing_as_reference: bool = False,
+    legacy_inheritance: bool = False,
 ) -> None:
     """Annotate VCF file with Mendelian consistency information.
 
@@ -1286,11 +1636,15 @@ def annotate_vcf_with_mendelian_consistency(
         output_vcf: Path to output VCF file (can be .vcf or .vcf.gz)
         ped: Path to pedigree file
         passonly: If True, only annotate PASS variants
+        missing_as_reference: reproduce the pre-v0.3 reading of ``./.``; see
+            ``--legacy-missing-as-reference``.
     """
     log.info(f"Annotating VCF file {input_vcf} with Mendelian consistency")
 
     # Parse pedigree to get trios
     dict_ped = parse_ped(ped)
+    sexes = parse_ped_sexes(ped)
+    sex_chromosomes = detect_sex_chromosomes(input_vcf)
 
     # Read VCF file
     reader = vcfpy.Reader.from_path(str(input_vcf))
@@ -1377,7 +1731,12 @@ def annotate_vcf_with_mendelian_consistency(
             trio_statuses = {}
             for child, father, mother in trios:
                 status = is_variant_inconsistent(
-                    variant=variant, names_trio=[child, father, mother]
+                    variant=variant,
+                    names_trio=[child, father, mother],
+                    missing_as_reference=missing_as_reference,
+                    child_sex=sexes.get(child),
+                    sex_chromosomes=sex_chromosomes,
+                    legacy_inheritance=legacy_inheritance,
                 )
                 trio_statuses[child] = status.name
 
@@ -1444,7 +1803,31 @@ def mendelian_consistency(
     size_stratification: bool = True,
     fig: PosixPath | None = None,
     plot_color: str = "#1f77b4",
+    missing_as_reference: bool = False,
+    legacy_inheritance: bool = False,
 ) -> None:
+    """Run the Mendelian consistency check over *input* and write the reports.
+
+    With *missing_as_reference* the pre-v0.3 reading of a no-call is restored so
+    that previously published numbers reproduce exactly; see
+    ``--legacy-missing-as-reference``.  The children's sexes come from the PED
+    sex column and the PARs from the build of *input* (its chrX contig length);
+    *legacy_inheritance* restores the rules before both existed, see
+    ``--legacy-lenient-inheritance``.
+    """
+    if legacy_inheritance:
+        log.warning(
+            "--legacy-lenient-inheritance: a child 0/0 counts as consistent "
+            "whatever its parents carry, and sex chromosomes are scored by the "
+            "written ploidy alone (pre-2026-10 rules)."
+        )
+    if missing_as_reference:
+        log.warning(
+            "--legacy-missing-as-reference: missing genotypes (./.) are counted "
+            "as observed homozygous reference calls.  The consistency figure "
+            "produced under this flag is the pre-v0.3 one and does not "
+            "distinguish a technical dropout from an observed reference allele."
+        )
     regions_tree: dict[str, IntervalTree] | None = (
         load_regions_from_bed(regions) if regions is not None else None
     )
@@ -1461,8 +1844,12 @@ def mendelian_consistency(
             min_size=min_size,
             regions=regions_tree,
             svtypes=svtypes,
+            missing_as_reference=missing_as_reference,
+            legacy_inheritance=legacy_inheritance,
         )
 
+    sexes: dict[str, int | None] = parse_ped_sexes(ped) if ped else {}
+    sex_chromosomes = detect_sex_chromosomes(input)
     variants: list[vcfpy.Record] = parse_variants(path_vcf=input, passonly=passonly)
     if ped:
         trios = get_trios_from_variants(variants, ped)
@@ -1486,6 +1873,10 @@ def mendelian_consistency(
                 regions=regions_tree,
                 svtypes=svtypes,
                 size_stratification=size_stratification,
+                missing_as_reference=missing_as_reference,
+                child_sex=sexes.get(sample),
+                sex_chromosomes=sex_chromosomes,
+                legacy_inheritance=legacy_inheritance,
             )
             all_dict_stats[sample] = dict_stats
             if all_size_dict_stats is not None and size_stats is not None:
@@ -1528,6 +1919,8 @@ def run(args, **kwargs):
         size_stratification=args.size_stratification,
         fig=args.fig,
         plot_color=args.plot_color,
+        missing_as_reference=args.missing_as_reference,
+        legacy_inheritance=args.legacy_inheritance,
     )
     return
 
@@ -1635,6 +2028,34 @@ def get_parser():
             "<prefix>_stacked_combined.{svg,png}, "
             "<prefix>_stacked_per_svtype.{svg,png}, and "
             "<prefix>_size_scatter.{svg,png} (when size stratification is on)."
+        ),
+    )
+    parser.add_argument(
+        "--legacy-missing-as-reference",
+        action="store_true",
+        dest="missing_as_reference",
+        default=False,
+        help=(
+            "Restore the pre-v0.3 reading of a missing genotype: count './.' as "
+            "an observed homozygous reference call instead of reporting it as a "
+            "'no_call'.  Only for reproducing numbers published before the "
+            "no-call outcome existed -- under this flag a technical dropout in "
+            "the child scores as a correct inheritance and a dropout in a parent "
+            "of a carrier child scores as a Mendelian violation."
+        ),
+    )
+    parser.add_argument(
+        "--legacy-lenient-inheritance",
+        action="store_true",
+        dest="legacy_inheritance",
+        default=False,
+        help=(
+            "Restore the pre-2026-10 inheritance rules: a child 0/0 counts as "
+            "consistent even with a 1/1 parent, and a haploid child genotype is "
+            "scored mother-only on any chromosome while a son's diploid chrX "
+            "genotype needs an alt from his father.  Only for reproducing "
+            "earlier numbers; by default the PED sex column and the PARs of the "
+            "VCF's build decide the sex-linked rules."
         ),
     )
     parser.add_argument(

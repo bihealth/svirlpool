@@ -71,16 +71,9 @@ class ConsensusPadding:
 
 
 @attrs.define
-class ConsensusDistortion:
-    position: int
-    size: int
-    type: int  # 0 for insertion, 1 for deletion
-    readname: str
-    forward: bool  # True if the read is in the forward direction
-
-
-@attrs.define
 class Consensus:
+    """A local consensus sequence and the cut reads aligned to it."""
+
     ID: str
     crIDs: list[int]
     original_regions: list[tuple[str, int, int]]  # chr,start,end
@@ -88,10 +81,7 @@ class Consensus:
     consensus_padding: ConsensusPadding | None = None
     intervals_cutread_alignments: list[
         tuple[int, int, str, bool]
-    ] = []  # start,end,readname,forward
-    cut_read_alignment_signals: list[
-        datatypes.ReadAlignmentSignals
-    ] = []  # ReadAlignmentSignals objects of the aligned cut reads to their consensus
+    ] = []  # start,end,readname,forward; core-consensus coordinates
     clustering_meta_data: dict[
         str, str | int | float
     ] = {}  # metadata from the clustering step
@@ -99,28 +89,30 @@ class Consensus:
     def unstructure(self):
         return cattrs.unstructure(self)
 
+    def padded_description(self) -> str:
+        """FASTA description of the padded sequence, e.g.
+        `core=33485-67591 region=chr4:190093012-190093512 phasing=phased`:
+        the core's interval on the padded sequence, the first reference region
+        it was assembled for, and its phasing status. svirltile.db keeps it
+        with the sequence; parse_padded_description reads it back."""
+        if self.consensus_padding is None:
+            raise ValueError(f"Consensus {self.ID} has no consensus_padding.")
+        start, end = self.consensus_padding.consensus_interval_on_sequence_with_padding
+        fields = [f"core={start}-{end}"]
+        if self.original_regions:
+            chrom, region_start, region_end = self.original_regions[0]
+            fields.append(f"region={chrom}:{region_start}-{region_end}")
+        status = self.clustering_meta_data.get("phasing_status")
+        if status:
+            fields.append(f"phasing={status}")
+        return " ".join(fields)
+
     def get_used_readnames(self) -> set[str]:
         """Returns a set of read names that were used to generate this consensus."""
         return {
             readname
             for start, end, readname, forward in self.intervals_cutread_alignments
         }
-
-    def get_consensus_distortions(self) -> list[ConsensusDistortion]:
-        if len(self.cut_read_alignment_signals) == 0:
-            return []
-        return [
-            ConsensusDistortion(
-                position=signal.ref_start,
-                size=signal.size,
-                type=signal.sv_type,
-                readname=ras.read_name,
-                forward=ras.alignment_forward,
-            )
-            for ras in self.cut_read_alignment_signals
-            for signal in ras.SV_signals
-            if signal.sv_type in (0, 1)
-        ]
 
     def get_max_cutread_coverage(self) -> int:
         # compute the maximum depth of overlaps of cut reads on the consensus
@@ -135,6 +127,29 @@ class Consensus:
             current_depth += event_type
             max_depth = max(max_depth, current_depth)
         return max_depth
+
+
+def parse_padded_description(description: str) -> dict[str, str | int]:
+    """The fields of Consensus.padded_description, from a FASTA description
+    (with or without the leading sequence ID): core_start, core_end, and, when
+    present, chrom, region_start, region_end and phasing. Empty for a
+    description without a core field (svirltile.db built before it existed)."""
+    fields = dict(token.split("=", 1) for token in description.split() if "=" in token)
+    if "core" not in fields:
+        return {}
+    start, end = fields["core"].split("-")
+    result: dict[str, str | int] = {"core_start": int(start), "core_end": int(end)}
+    if "region" in fields:
+        chrom, interval = fields["region"].rsplit(":", 1)
+        region_start, region_end = interval.split("-")
+        result |= {
+            "chrom": chrom,
+            "region_start": int(region_start),
+            "region_end": int(region_end),
+        }
+    if "phasing" in fields:
+        result["phasing"] = fields["phasing"]
+    return result
 
 
 @attrs.define

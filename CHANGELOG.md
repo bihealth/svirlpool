@@ -1,5 +1,46 @@
 # Changelog
 
+## [0.3.0](https://github.com/bihealth/svirlpool/compare/v0.2.0...v0.3.0) (2026-12-07)
+
+The version used for the Svirlpool callsets of the revised manuscript
+(evaluated at commit 82621f3 on `fix/all-fixes-integration`).
+
+### ⚠ BREAKING CHANGES
+
+* Databases and consensus records that carry the removed per-read size-distortion noise model are no longer read; rerun `svirlpool run`.
+* The no-op flags `--max_cohens_d`, `--scale-by-complexity-factor` (sv-calling), `--distance-scale`, `--falloff` (consensus-align) and `--min-alt-reads` (run) are removed and refused.
+
+### Features
+
+* **sv-calling:** core-alignment merge on by default; the same allele is judged by core-vs-core alignment (`--no-core-alignment-merge` to switch off)
+* **sv-calling:** haplotype-aware vertical merge is the default; the merge size test is one floored relative bound (0.1 of the larger size)
+* **sv-calling:** `--merge-audit`, `--no-vertical-merge` and `--size-gates` for grading merge decisions
+* **consensus:** phased clustering, the balanced clustering strategy and lamassemble-onestrand are the defaults; lamassemble runs in-process
+* **consensus:** read selection for crowded candidate regions (`--read-selection-factor`), escalation level by assembly size, deterministic budgets (`--max-assembly-bp`, adaptive LAST `-m`) and an optional `--container-time-limit`
+* **consensus:** padded consensus headers say where the core lies
+* **candidate_regions:** concordant signal seeds and a satellite rule for tandem repeats
+* **run:** expose `--cutoff-median-readcount-per-region` and `--cn-override`; log lamassemble failures unconditionally
+
+### Bug Fixes
+
+* **genotyping:** score genotypes in log space and emit PL/GP; report missing evidence as a no-call instead of a confident 0/0; cap GQ at the declared ceiling; renormalise the posterior after a multi-assembly override
+* **genotyping:** give insertions the breakpoint-placement margin and read their copy number from the CN track
+* **merging:** the size-similarity tolerance is a true fractional bound; a degenerate size population is not an effect size
+* **SVpatterns:** weight distortions by consensus-local distance
+* **consensus:** pad at the outermost anchored junction and join the padding flanks where their reads leave the consensus; orient inversion reads for phasing by shared k-mers
+* **consensus:** containers without a consensus no longer fail on reads dropped by read selection; append to the diagnostics log instead of truncating it
+* **consensus_align:** check size-distortion values, not dict length; no IndexError on breakends at the core interval border
+* **sv-calling:** merge only nearby same-type indel fragments horizontally
+* **signalprocessing:** skip reference contigs absent from the alignments and reject alignments on contigs missing from the reference
+* **reproducibility:** sort every set-derived order that reaches persisted output, so the output is deterministic
+* **mendel:** strict inheritance, sex chromosomes from the PED and the build; a no-call is its own Mendelian outcome
+
+### Performance
+
+* **consensus:** vectorised phasing all-vs-all with masked repeat seeds and BLAS products; heavy containers skip to the last escalation level
+* **candidate_regions:** signal support per read inside tandem repeats
+* **core-alignment-merge:** align only 5 kb around a core's SVs and reuse the inverted alignment
+
 ## [0.2.0](https://github.com/bihealth/svirlpool/compare/v0.1.2...v0.2.0) (2026-06-29)
 
 

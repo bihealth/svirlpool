@@ -15,13 +15,16 @@ import hashlib
 import json
 import logging
 import os
-import random
 import shlex
 import shutil
 import sqlite3
+import statistics
 import subprocess
 import sys
 import tempfile
+import time
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 import attrs
@@ -33,12 +36,18 @@ from Bio import SeqIO, SeqUtils
 from Bio.Seq import Seq
 from Bio.SeqRecord import SeqRecord
 from intervaltree import IntervalTree
-from sklearn.cluster import KMeans, SpectralClustering
 
-from ..signalprocessing import alignments_to_rafs, copynumber_tracks
+from ..signalprocessing import alignments_to_rafs
 from ..util import datatypes, util
 from ..util.signal_loss_logger import get_signal_loss_logger
-from . import consensus_class, consensus_lib
+from . import (
+    consensus_class,
+    lamassemble,
+    read_phasing,
+    read_selection,
+    ref_read_phasing,
+    tool_timeouts,
+)
 from . import read_cache as read_cache_mod
 
 matplotlib.use("Agg")  # Use non-interactive backend
@@ -423,6 +432,7 @@ def get_read_alignment_intervals_in_cr(
     crs: list[datatypes.CandidateRegion],
     buffer_clipped_length: int,
     dict_alignments: dict[int, list[pysam.AlignedSegment]],
+    flank: int | None = None,
 ) -> dict[str, list[tuple[int, int, str, int, int]]]:
     """
     Extract read alignment intervals in candidate regions.
@@ -443,7 +453,15 @@ def get_read_alignment_intervals_in_cr(
                 f"aln {aln} is not a pysam.AlignedSegment"
             )
     dict_all_intervals: dict[str, list[tuple[int, int, str, int, int]]] = {}
-    cr_extents = {cr.crID: (cr.referenceStart, cr.referenceEnd) for cr in crs}
+    # Reads are cut to the CR extent widened by CR_CUT_FLANK: a CR that lies
+    # inside a tandem repeat otherwise yields pure-repeat read pieces with no
+    # unique anchor, which lamassemble cannot link to each other.
+    if flank is None:
+        flank = CR_CUT_FLANK
+    cr_extents = {
+        cr.crID: (max(0, cr.referenceStart - flank), cr.referenceEnd + flank)
+        for cr in crs
+    }
     # get the maximum insertion size of all original alignments in the candidate regions
     max_insertion_size = max(
         [sv.size for cr in crs for sv in cr.sv_signals if sv.sv_type == 0], default=0
@@ -585,81 +603,6 @@ def trim_reads(
 # =============================================================================
 
 
-def _rank_reads_by_similarity(
-    similarity_matrix: np.ndarray,
-    sim_read_names: list[str],
-    cluster_read_names: list[str],
-) -> list[str]:
-    """
-    rank all reads of the cluster by similarity to all others. Largest similarity is ranked highest.
-    """
-    if len(cluster_read_names) == 1:
-        return cluster_read_names
-
-    name_to_idx = {name: i for i, name in enumerate(sim_read_names)}
-    cluster_indices = np.array([name_to_idx[r] for r in cluster_read_names])
-
-    # Sub-matrix for the cluster
-    sub_sim = similarity_matrix[np.ix_(cluster_indices, cluster_indices)]
-    # Mean similarity of each read to all other reads in the cluster
-    mean_similarities = sub_sim.mean(axis=1)
-    # sort reads by mean similarity
-    sim_ranks = np.argsort(-mean_similarities)  # negative for descending order
-    # return the readnames sorted by similarity
-    return [cluster_read_names[i] for i in sim_ranks]
-
-
-def _rank_reads_by_alignment_lengths(
-    pairwise_alignment_lengths_matrix: np.ndarray,
-    sim_read_names: list[str],
-    cluster_read_names: list[str],
-) -> list[str]:
-    """
-    rank all reads of the cluster by the sum of their alignment lengths to all other reads in the cluster. Largest sum is ranked highest.
-    """
-    if len(cluster_read_names) == 1:
-        return cluster_read_names
-
-    name_to_idx = {name: i for i, name in enumerate(sim_read_names)}
-    cluster_indices = np.array([name_to_idx[r] for r in cluster_read_names])
-
-    # Sub-matrix for the cluster
-    sub_sim = pairwise_alignment_lengths_matrix[
-        np.ix_(cluster_indices, cluster_indices)
-    ]
-    # sum alignment lengths of each read to all other reads in the cluster
-    for i in range(sub_sim.shape[0]):
-        sub_sim[i, i] = 0
-    sum_alignment_lengths = sub_sim.sum(axis=1)
-    # sort reads by sum of alignment lengths
-    sim_ranks = np.argsort(-sum_alignment_lengths)  # negative for descending order
-    # return the readnames sorted by sum of alignment lengths
-    return [cluster_read_names[i] for i in sim_ranks]
-
-
-def find_representative_read(
-    similarity_matrix: np.ndarray,
-    pairwise_alignment_lengths_matrix: np.ndarray,
-    sim_read_names: list[str],
-    cluster_read_names: list[str],
-) -> str:
-    """Find the representative read of a cluster based on similarity and alignment lengths."""
-    # rank reads by similarity and alignment lengths
-    ranked_by_similarity = _rank_reads_by_similarity(
-        similarity_matrix, sim_read_names, cluster_read_names
-    )
-    ranked_by_alignment_lengths = _rank_reads_by_alignment_lengths(
-        pairwise_alignment_lengths_matrix, sim_read_names, cluster_read_names
-    )
-    ranksums: np.ndarray = np.zeros(len(cluster_read_names))
-    for i, read in enumerate(cluster_read_names):
-        ranksums[i] = ranked_by_similarity.index(
-            read
-        ) + ranked_by_alignment_lengths.index(read)
-    representative_read = cluster_read_names[np.argmin(ranksums)]
-    return representative_read
-
-
 def make_consensus_with_racon_subsampled(
     reference_fasta: Path,
     sam_alignments: Path,
@@ -761,6 +704,72 @@ def align_reads_to_record(
 # cmd_lamassembly = "lamassemble --name {consensus_dict['ID']} --all -P {threads} -f fa -s 0 {strlamassemble_mat)} {tmp_reads.name}" # shoul dbe written to the opened tmp consensus file
 
 
+#: lamassemble/LAST's -m: max initial matches per query position. LAST's default
+#: of 5 drops every seed in a short tandem repeat, where each k-mer matches many
+#: times, so the reads cannot be linked and lamassemble silently emits an empty
+#: consensus ("using 1 out of 14 sequences").
+LAMASSEMBLE_MAX_INITIAL_MATCHES = 50
+
+#: --lamassemble-max-initial-matches: the -m values tried in turn, each further
+#: one only when the layout of the previous one left reads unlinked (see
+#: lamassemble.LamassembleParams.m_fallback). In satellite arrays -m 50 makes
+#: LAST 6-45x slower than -m 10, which already links the reads there
+#: (82621f3:experiments/time_limit/README.md, section 6.3).
+_max_initial_matches: tuple[int, ...] = (LAMASSEMBLE_MAX_INITIAL_MATCHES,)
+
+
+def parse_max_initial_matches(text: str) -> tuple[int, ...]:
+    """'10,50' -> (10, 50)"""
+    try:
+        ms = tuple(int(x) for x in str(text).split(","))
+    except ValueError as e:
+        raise ValueError(f"-m values '{text}' are not a list of integers") from e
+    if not ms or any(m < 1 for m in ms):
+        raise ValueError(f"-m values '{text}' must be >= 1")
+    return ms
+
+
+@contextmanager
+def max_initial_matches(ms: Sequence[int]) -> Iterator[None]:
+    """lamassemble's -m values (see `_max_initial_matches`) inside the block."""
+    global _max_initial_matches
+    outer = _max_initial_matches
+    _max_initial_matches = tuple(ms)
+    try:
+        yield
+    finally:
+        _max_initial_matches = outer
+
+
+#: Flank (bp) added on both sides of a candidate region when cutting reads.
+CR_CUT_FLANK = 200
+
+
+#: The consensus methods that assemble with lamassemble (svirlpool's in-process
+#: port of it, ``lamassemble.py``). "lamassemble" gives the same consensus as the
+#: lamassemble command; "lamassemble-onestrand" orients the reads first and lets
+#: LAST align them on one strand only (about half of LAST's work).
+LAMASSEMBLE_METHODS = ("lamassemble", "lamassemble-onestrand")
+CONSENSUS_METHODS = (*LAMASSEMBLE_METHODS, "racon")
+#: The default: on the HG002/3/4 trio at 20x, 11% less CPU per svirlpool run
+#: than "lamassemble" for 0.001 lower non-TRF F1 and 0.003 lower Mendelian
+#: consistency.
+DEFAULT_CONSENSUS_METHOD = "lamassemble-onestrand"
+
+
+def lamassemble_params(both_strands: bool = True) -> lamassemble.LamassembleParams:
+    """lamassemble options of svirlpool: -s 2 -g 67 -m 50 (-m: see
+    `max_initial_matches`)."""
+    m, *fallback = _max_initial_matches
+    return lamassemble.LamassembleParams(
+        seq_min="2",
+        gap_max=67,
+        m=m,
+        m_fallback=tuple(fallback),
+        both_strands=both_strands,
+    )
+
+
 def make_consensus_with_lamassemble(
     lamassemble_mat: Path,
     reads_file: Path,
@@ -769,48 +778,45 @@ def make_consensus_with_lamassemble(
     threads: int,
     timeout: int,
     verbose: bool = False,
+    both_strands: bool = True,
 ) -> str | None:
-    """Assemble reads with lamassemble and return the consensus sequence as a string."""
-    # try to run lamassemble. if it fails or the output is empty, return None.
-    # lamassemble writes its output to the command line, so the output should be caught from there.
-    # cmd_lamassemble = f"lamassemble --name {consensus_name} --all -P {threads} -f fa -s 0 {str(lamassemble_mat)} {str(reads_file)}"
-    cmd_lamassemble = f"lamassemble --name {consensus_name} -P {threads} -f fa -s 2 -g 67 {str(lamassemble_mat)} {str(reads_file)}"
-    log.info(
-        f"Running lamassemble with command:\n{cmd_lamassemble}\nwith timeout of {timeout} seconds"
-    )
-    result: str = ""
+    """Assemble reads with lamassemble and return the consensus sequence as a string.
+
+    Same as ``lamassemble --name NAME -P THREADS -f fa -s 2 -g 67 -m 50 MAT
+    READS > OUTPUT``, run in-process (see ``lamassemble.py``). Returns None
+    if the assembly fails, times out or is empty.
+    """
     try:
-        with open(output, "w") as f:
-            subprocess.check_call(
-                shlex.split(cmd_lamassemble), stdout=f, timeout=timeout
-            )
-        # read the output file and return the sequence as a string
-        try:
-            consensus_sequence = next(SeqIO.parse(output, "fasta"))
-            if len(consensus_sequence.seq) == 0:
-                if verbose:
-                    log.warning(
-                        f"lamassemble produced an empty consensus for {consensus_name}"
-                    )
-                return None
-            result = str(consensus_sequence.seq)
-        except StopIteration:
-            if verbose:
-                log.warning(
-                    f"lamassemble failed to produce a consensus for {consensus_name}"
-                )
-            return None
-    except subprocess.TimeoutExpired:
-        if verbose:
-            log.warning(
-                f"lamassemble timed out for {consensus_name} after {timeout} seconds"
-            )
+        sequences = lamassemble.read_sequences(reads_file)
+        log.info(
+            f"Running lamassemble on {reads_file} for {consensus_name} "
+            f"(both strands: {both_strands}) with timeout of {timeout} seconds "
+            f"({len(sequences)} reads, {sum(len(s) for _, s in sequences)} bp)"
+        )
+        consensus_sequence = lamassemble.assemble(
+            sequences,
+            train_file=lamassemble_mat,
+            params=lamassemble_params(both_strands),
+            threads=threads,
+            timeout=timeout,
+        )
+    # Always logged: a wall-clock timeout on a loaded node otherwise drops the
+    # cluster, and with it often the whole container, without a trace.
+    except lamassemble.LamassembleTimeout:
+        tool_timeouts.record("lamassemble")
+        log.warning(
+            f"lamassemble timed out for {consensus_name} after {timeout} seconds"
+        )
         return None
-    except subprocess.CalledProcessError as e:
-        if verbose:
-            log.warning(f"lamassemble failed for {consensus_name} with error: {e}")
+    except (subprocess.CalledProcessError, RuntimeError, OSError) as e:
+        log.warning(f"lamassemble failed for {consensus_name} with error: {e}")
         return None
-    return result
+    with open(output, "w") as f:
+        f.write(f">{consensus_name}\n{consensus_sequence}\n")
+    if len(consensus_sequence) == 0:
+        log.warning(f"lamassemble produced an empty consensus for {consensus_name}")
+        return None
+    return consensus_sequence
 
 
 # =============================================================================
@@ -818,10 +824,46 @@ def make_consensus_with_lamassemble(
 # =============================================================================
 
 
+#: minimap2 options for aligning cut reads to their consensus (PAF output).
+#: Secondary alignments are not reported; primary and supplementary are kept.
+#: ``-c`` makes minimap2 compute the base-level alignment so the PAF ends are
+#: those of the former SAM records. Without it the ends come from chaining:
+#: on 543 real alignment jobs (HG002, 2 consensus batches) they were off by a
+#: median 7 bp (95th percentile ~30 bp) for cut reads and 13-15 bp (95th
+#: percentile 200-255 bp) for re-distributed reads, which changed the
+#: supporting reads at 7% resp. 31% of SV breakpoints and, for re-distributed
+#: reads, the chosen primary. With ``-c`` the intervals were identical to the
+#: SAM-derived ones, order included.
+CUTREAD_TO_CONSENSUS_ALN_ARGS = "-c --secondary=no -U 10,25 -H"
+#: The same for re-distributing unused reads to the consensus they fit best.
+UNUSED_READS_TO_CONSENSUS_ALN_ARGS = "-c --secondary=no -U 25,75 -H"
+
+
+def cutread_intervals_from_paf(
+    records: list[util.PafRecord],
+    target_order: dict[str, int] | None = None,
+) -> list[tuple[int, int, str, bool]]:
+    """Turn PAF records into ``Consensus.intervals_cutread_alignments`` entries.
+
+    Each entry is (target start, target end, read name, is_forward) on the
+    consensus the read aligned to. The records are ordered by (target, start,
+    strand) with ties kept in minimap2's order -- the order of a
+    coordinate-sorted BAM, which the intervals were built from before. Targets
+    are ordered by ``target_order`` (their index in the reference FASTA) or,
+    without it, by name.
+    """
+    if target_order is None:
+        target_order = {
+            name: i for i, name in enumerate(sorted({r.target_name for r in records}))
+        }
+    ordered = sorted(
+        records,
+        key=lambda r: (target_order[r.target_name], r.target_start, not r.is_forward),
+    )
+    return [(r.target_start, r.target_end, r.query_name, r.is_forward) for r in ordered]
+
+
 def final_consensus(
-    samplename: str,
-    min_indel_size: int,
-    min_bnd_size: int,
     reads_fasta: Path,
     consensus_fasta_path: Path,
     consensus_sequence: str,
@@ -830,7 +872,6 @@ def final_consensus(
     original_regions: list[tuple[str, int, int]],
     threads: int,
     verbose: bool,
-    tmp_dir_path: Path | None = None,
 ) -> consensus_class.Consensus | None:
     # check if the consensus_fasta_path or reads_fasta are empty. if so, raise an exception
     if os.path.getsize(consensus_fasta_path) == 0:
@@ -840,56 +881,21 @@ def final_consensus(
     if os.path.getsize(reads_fasta) == 0:
         raise ValueError(f"reads fasta {reads_fasta} is empty. Cannot proceed.")
 
-    min_cr = min(crIDs)
-    tmp_alignments = tempfile.NamedTemporaryFile(
-        dir=tmp_dir_path,
-        prefix=f"consensus.{str(min_cr)}.final_tmp_alignments.",
-        suffix=".bam",
-        delete=False if tmp_dir_path else True,
-    )
-
-    util.align_reads_with_minimap(
-        bamout=tmp_alignments.name,
-        reads=reads_fasta,
+    # Only the extent, read name and strand of each alignment are used, so a
+    # PAF is enough; no CIGAR is parsed.
+    records = util.align_reads_with_minimap_paf(
         reference=consensus_fasta_path,
-        aln_args=" -Y --sam-hit-only --secondary=no  -U 10,25 -H",
+        reads=reads_fasta,
+        aln_args=CUTREAD_TO_CONSENSUS_ALN_ARGS,
         threads=threads,
     )
-
-    # Parse alignments using context manager
-    with pysam.AlignmentFile(tmp_alignments.name, mode="r") as aln_file:
-        cut_read_alns: list[pysam.AlignedFragment] = list(aln_file)
-    if len(cut_read_alns) == 0:
+    if len(records) == 0:
         log.warning(
-            f"No alignments found for consensus {ID} in {tmp_alignments.name}. Returning None."
+            f"No alignments found for consensus {ID} of the reads in {reads_fasta}. Returning None."
         )
         return None
 
-    # Extract SV signals from alignments
-    cut_read_alignment_signals = [
-        parse_ReadAlignmentSignals_from_alignment(
-            alignment=aln,
-            min_signal_size=min_indel_size,
-            min_bnd_size=min_bnd_size,
-            samplename=samplename,
-        )
-        for aln in cut_read_alns
-    ]
-
-    # Extract alignment intervals
-    intervals_cutread_alignments = [
-        (aln.reference_start, aln.reference_end, aln.query_name, aln.is_forward)
-        for aln in cut_read_alns
-    ]
-    # if they are empty, then raise an exception
-    if len(intervals_cutread_alignments) == 0:
-        raise ValueError(
-            f"No alignment intervals found for consensus {ID} in {tmp_alignments.name}. Cannot proceed."
-        )
-    if len(cut_read_alignment_signals) == 0:
-        log.warning(
-            f"No alignment signals found for consensus {ID} -> no distortions available?. Returning None."
-        )
+    intervals_cutread_alignments = cutread_intervals_from_paf(records)
 
     # Create final Consensus object
     result = consensus_class.Consensus(
@@ -897,7 +903,6 @@ def final_consensus(
         crIDs=crIDs,
         original_regions=original_regions,
         consensus_sequence=consensus_sequence,
-        cut_read_alignment_signals=cut_read_alignment_signals,
         intervals_cutread_alignments=intervals_cutread_alignments,
     )
     log.debug(
@@ -909,37 +914,22 @@ def final_consensus(
     )
 
     if verbose:
-        alignments_to_rafs.display_ascii_alignments(
-            alignments=cut_read_alns, terminal_width=125
+        log.info(
+            f"cut reads aligned to consensus {ID} (start, end, read, forward):\n"
+            + "\n".join(str(interval) for interval in intervals_cutread_alignments)
         )
 
     return result
 
 
 def add_cutread_alignments_to_consensus_inplace(
-    alns: list[pysam.AlignedSegment],
+    intervals: list[tuple[int, int, str, bool]],
     consensus: consensus_class.Consensus,
-    min_indel_size: int,
-    min_bnd_size: int,
-    samplename: str,
 ) -> None:
-    cut_read_alignment_signals = [
-        parse_ReadAlignmentSignals_from_alignment(
-            alignment=aln,
-            min_signal_size=min_indel_size,
-            min_bnd_size=min_bnd_size,
-            samplename=samplename,
-        )
-        for aln in alns
-    ]
-    intervals_cutread_alignments = [
-        (aln.reference_start, aln.reference_end, aln.query_name, aln.is_forward)
-        for aln in alns
-    ]
-    consensus.cut_read_alignment_signals.extend(cut_read_alignment_signals)
-    consensus.intervals_cutread_alignments.extend(intervals_cutread_alignments)
+    """Append cut-read intervals (see ``cutread_intervals_from_paf``) to a consensus."""
+    consensus.intervals_cutread_alignments.extend(intervals)
     log.debug(
-        f"Added {len(alns)} alignments to consensus {consensus.ID}. Now has {len(consensus.cut_read_alignment_signals)} signals and {len(consensus.intervals_cutread_alignments)} intervals."
+        f"Added {len(intervals)} alignments to consensus {consensus.ID}. Now has {len(consensus.intervals_cutread_alignments)} intervals."
     )
 
 
@@ -1204,6 +1194,12 @@ def prepare_and_run_racon(
 
 # This function is run after cut reads of one cluster have been aligned to
 # their representative read (for racon/lamassemble).
+def fasta_bp(path: Path | str) -> int:
+    """Summed sequence length of a FASTA file."""
+    with open(path) as f:
+        return sum(len(line.strip()) for line in f if not line.startswith(">"))
+
+
 def assemble_consensus(
     lamassemble_mat: Path | None | str,
     name: str,
@@ -1216,10 +1212,16 @@ def assemble_consensus(
     tmp_dir_path: Path | None = None,
     verbose: bool = False,
 ) -> str | None:
-    if method not in ("lamassemble", "racon"):
+    if method not in CONSENSUS_METHODS:
         raise ValueError(
-            f"Unknown consensus method '{method}'. Choose 'lamassemble' or 'racon'."
+            f"Unknown consensus method '{method}'. Choose one of {CONSENSUS_METHODS}."
         )
+    bp = fasta_bp(reads_fasta)
+    # --max-assembly-bp: drop the container before an oversized assembly starts
+    tool_timeouts.check_assembly_size(bp)
+    # --escalation-bp: a large assembly starts at the escalation level its size
+    # needs instead of timing out at a lower one first
+    tool_timeouts.require_level(bp)
 
     with tempfile.TemporaryDirectory():
         if method == "racon":
@@ -1243,819 +1245,392 @@ def assemble_consensus(
                 timeout=timeout,
                 threads=threads,
                 verbose=verbose,
+                both_strands=method == "lamassemble",
             )
             if consensus_sequence is not None:
                 return consensus_sequence
     return None
 
 
-def partition_reads_spectral(
-    similarity_matrix: np.ndarray, read_names: list[str], n_clusters: int
-) -> dict[str, int]:
-    """Cluster reads via spectral clustering on a precomputed similarity matrix.
+#: Bin (bp) of the reference coverage that ``assembly_reads`` caps.
+ASSEMBLY_COVERAGE_BIN = 100
 
-    Args:
-        similarity_matrix: Symmetric (n, n) similarity matrix with values in [0, 1].
-        read_names: Ordered list of read names corresponding to matrix rows/columns.
-        n_clusters: Number of clusters to produce.
 
-    Returns:
-        Dict mapping each read name to its cluster label (0-indexed).
+def read_reference_spans(
+    alns: dict[int, list[pysam.AlignedSegment]],
+    crs: list[datatypes.CandidateRegion],
+    flank: int = CR_CUT_FLANK,
+) -> dict[str, list[tuple[str, int, int]]]:
+    """The reference intervals the alignments of each read cover, clipped to
+    the extent of the candidate regions +- `flank` on each chromosome."""
+    extent: dict[str, tuple[int, int]] = {}
+    for cr in crs:
+        lo, hi = extent.get(cr.chr, (cr.referenceStart, cr.referenceEnd))
+        extent[cr.chr] = (min(lo, cr.referenceStart), max(hi, cr.referenceEnd))
+    spans: dict[str, list[tuple[str, int, int]]] = {}
+    for alnlist in alns.values():
+        for aln in alnlist:
+            if aln.reference_name not in extent:
+                continue
+            lo, hi = extent[aln.reference_name]
+            start = max(aln.reference_start, lo - flank)
+            end = min(aln.reference_end, hi + flank)
+            if start < end:
+                spans.setdefault(aln.query_name, []).append(
+                    (aln.reference_name, start, end)
+                )
+    return spans
+
+
+def assembly_reads(
+    readnames: list[str],
+    spans: dict[str, list[tuple[str, int, int]]],
+    max_reads: int,
+    bin_size: int = ASSEMBLY_COVERAGE_BIN,
+) -> list[str]:
+    """The reads of an allele to assemble: at most about `max_reads` over every
+    `bin_size` bin of the reference they cover (0: all reads).
+
+    lamassemble aligns every read pair, so its time grows with the square of
+    the read count, and repeats multiply the alignments of each pair. Reads
+    covering more of the reference are taken first (ties by name, i.e. at
+    random for UUIDs); a read is taken while one of its bins has fewer than
+    `max_reads` reads. A short region thus gets `max_reads` spanning reads, a
+    long one a tiling of reads with that depth. Reads without a span are left
+    out unless no read has one. The order of `readnames` is kept.
     """
-    clustering = SpectralClustering(
-        n_clusters=n_clusters,
-        affinity="precomputed",
-        assign_labels="kmeans",
-        random_state=42,
-    )
-
-    labels = clustering.fit_predict(similarity_matrix)
-    return {read: int(label) for read, label in zip(read_names, labels, strict=True)}
-
-
-def pairwise_alignment_lengths(
-    ava_alignments: list[pysam.AlignedSegment], read_names: list[str]
-) -> np.ndarray:
-    """Calculate pairwise alignment lengths from all-vs-all alignments.
-
-    Args:
-        ava_alignments: List of all-vs-all alignments as pysam AlignedSegment objects.
-        read_names: Ordered list of read names corresponding to the alignments.
-
-    Returns:
-        A symmetric (n, n) matrix where entry (i, j) is the length of the alignment
-        between read i and read j, or 0 if no alignment exists.
-    """
-    name_to_idx = {name: i for i, name in enumerate(read_names)}
-    n = len(read_names)
-    alignment_lengths = np.zeros((n, n), dtype=int)
-
-    for aln in ava_alignments:
-        if aln.is_unmapped or aln.query_name is None or aln.reference_name is None:
-            continue
-        query = aln.query_name
-        ref = aln.reference_name
-        if query not in name_to_idx or ref not in name_to_idx:
-            continue
-        i, j = name_to_idx[query], name_to_idx[ref]
-        length = aln.query_alignment_length or 0
-        alignment_lengths[i, j] = length
-        alignment_lengths[j, i] = length  # Symmetric
-
-    return alignment_lengths
+    if max_reads <= 0 or len(readnames) <= max_reads:
+        return list(readnames)
+    bins = {
+        rn: {
+            (chrom, b)
+            for chrom, start, end in spans.get(rn, ())
+            for b in range(start // bin_size, (end - 1) // bin_size + 1)
+        }
+        for rn in readnames
+    }
+    depth: dict[tuple[str, int], int] = {}
+    keep: set[str] = set()
+    for rn in sorted(readnames, key=lambda rn: (-len(bins[rn]), rn)):
+        if any(depth.get(b, 0) < max_reads for b in bins[rn]):
+            keep.add(rn)
+            for b in bins[rn]:
+                depth[b] = depth.get(b, 0) + 1
+    if not keep:
+        return list(readnames)
+    return [rn for rn in readnames if rn in keep]
 
 
-def consensus_while_clustering(
-    samplename: str,
-    lamassemble_mat: Path | str | None,
-    pool: dict[str, SeqRecord],
-    candidate_regions: dict[int, datatypes.CandidateRegion],
-    partitions: int,
-    timeout: int,
-    consensus_method: str,
-    threads: int = 1,
-    tmp_dir_path: Path | None = None,
-    figures_dir: Path | None = None,
-    verbose: bool = False,
-    densities_weight: float = 1.0,
-    max_intra_distance: float = -1.0,
-) -> dict[str, consensus_class.Consensus] | None:
-    # all-vs-all alignments with minimap2
-    # calculate penalties (called score_ras_from_alignments, but its really not a score, but a penalty)
-    # construct a graph of reads with edges between reads given by the alignment penalties. If no penalty is found, there is no edge.
-    # find a partition of the graph given N clusters that minimizes the sum of edge weights between clusters and contains all reads (min coverage set)
-    crIDs = [cr.crID for cr in candidate_regions.values()]
-    result: dict[str, consensus_class.Consensus] | None = None
-    max_ava_attempts = 4
-    ava_pool = dict(pool)  # mutable copy for subsampling
-    excluded_reads: list[str] = []  # reads dropped by subsampling
-    try:
-        with tempfile.TemporaryDirectory(
-            dir=tmp_dir_path, delete=False if tmp_dir_path else True
-        ) as tmp_dir:
-            # Retry all-vs-all alignment with subsampling on failure
-            ava_succeeded = False
-            for ava_attempt in range(max_ava_attempts):
-                if len(ava_pool) < 2:
-                    log.warning(
-                        f"Only {len(ava_pool)} read(s) remaining after subsampling. "
-                        "Cannot perform all-vs-all alignment."
-                    )
-                    break
+@attrs.frozen
+class AssemblyReadCap:
+    """``--assembly-max-reads``: the cap and the reads' reference spans."""
 
-                if ava_attempt > 0:
-                    # Subsample 50% of the current pool
-                    read_names_list = sorted(ava_pool.keys())
-                    n_keep = max(2, len(read_names_list) // 2)
-                    rng = random.Random(42 + ava_attempt)
-                    kept = rng.sample(read_names_list, n_keep)
-                    dropped = [r for r in read_names_list if r not in set(kept)]
-                    excluded_reads.extend(dropped)
-                    ava_pool = {r: ava_pool[r] for r in kept}
-                    log.info(
-                        f"AVA attempt {ava_attempt + 1}/{max_ava_attempts}: "
-                        f"subsampled to {len(ava_pool)} reads "
-                        f"({len(excluded_reads)} reads excluded so far)."
-                    )
+    max_reads: int
+    spans: dict[str, list[tuple[str, int, int]]]
 
-                # 1) write all read sequences to a temporary fasta file
-                tmp_all_reads = tempfile.NamedTemporaryFile(
-                    dir=tmp_dir,
-                    prefix="all_reads.",
-                    suffix=".fasta",
-                    delete=False if tmp_dir_path else True,
-                )
-                with open(tmp_all_reads.name, "w") as f:
-                    SeqIO.write(ava_pool.values(), f, "fasta")
-                # 2) align all reads to each other with minimap2
-                tmp_all_vs_all_sam = tempfile.NamedTemporaryFile(
-                    dir=tmp_dir,
-                    prefix="all_vs_all.",
-                    suffix=".bam",
-                    delete=False if tmp_dir_path else True,
-                )
-                try:
-                    util.align_reads_with_minimap(
-                        timeout=timeout,
-                        bamout=tmp_all_vs_all_sam.name,
-                        reads=tmp_all_reads.name,
-                        reference=tmp_all_reads.name,
-                        aln_args=" --sam-hit-only --secondary=yes -U 25,35 -H",
-                        tech="ava-ont",
-                        threads=threads,
-                    )
-                except (
-                    TimeoutError,
-                    subprocess.TimeoutExpired,
-                    subprocess.CalledProcessError,
-                ) as e:
-                    log.warning(
-                        f"AVA alignment failed on attempt {ava_attempt + 1}/{max_ava_attempts} "
-                        f"with {len(ava_pool)} reads: {e}"
-                    )
-                    continue
-
-                # 3) parse alignments using context manager
-                with pysam.AlignmentFile(tmp_all_vs_all_sam.name, mode="r") as aln_file:
-                    all_vs_all_alignments = list(aln_file)
-                if len(all_vs_all_alignments) == 0:
-                    log.warning(
-                        f"No alignments found in AVA on attempt {ava_attempt + 1}/{max_ava_attempts}. "
-                        "Retrying with fewer reads."
-                    )
-                    continue
-
-                ava_succeeded = True
-                break
-
-            if not ava_succeeded:
-                log.error(
-                    f"All {max_ava_attempts} AVA alignment attempts failed. Returning None."
-                )
-                return None
-
-            if len(excluded_reads) > 0:
-                log.info(
-                    f"AVA alignment succeeded with {len(ava_pool)} of {len(pool)} reads. "
-                    f"{len(excluded_reads)} excluded reads will be added to unused reads."
-                )
-
-            # 4) Build similarity matrix via consensus_lib pipeline
-            ava_path = Path(tmp_all_vs_all_sam.name)
-            all_reads = list(ava_pool.keys())
-            read_lengths = {name: len(rec.seq) for name, rec in ava_pool.items()}
-            if verbose:
-                # print all read lengths
-                for name, length in read_lengths.items():
-                    log.info(f"Read {name} has length {length}")
-
-            if figures_dir is not None:
-                figures_dir.mkdir(parents=True, exist_ok=True)
-                consensus_lib.visualize_ava_alignments(
-                    ava_path, figures_dir / "ava_alignment_lengths.png"
-                )
-                consensus_lib.visualize_alignment_presence(
-                    ava_path, figures_dir / "alignment_presence.png"
-                )
-
-            ava_signals = consensus_lib.parse_sv_signals_from_ava_alignments(
-                ava_alignments=ava_path,
-                min_signal_size=12,
-                min_bnd_size=100,
-            )
-            size_densities = consensus_lib.sv_size_densities_from_ava_signals(
-                ava_signals, figures_dir=figures_dir
-            )
-            densities = consensus_lib.importance_densities_from_ava_signals(
-                ava_signals=ava_signals,
-                size_densities=size_densities,
-            )
-            directed_signals = consensus_lib.parse_directed_signals_from_ava(
-                ava_alignments=ava_path,
-                min_signal_size=12,
-                min_bnd_size=100,
-            )
-
-            similarity_matrix, sim_read_names = (
-                consensus_lib.pairwise_similarity_matrix(
-                    directed_signals=directed_signals,
-                    densities=densities,
-                    read_lengths=read_lengths,
-                    all_read_names=all_reads,
-                    densities_weight=densities_weight,
-                )
-            )
-
-            if figures_dir is not None:
-                consensus_lib.visualize_importance_densities(
-                    densities=densities,
-                    output=figures_dir / "importance_densities.png",
-                )
-                consensus_lib.visualize_size_similarity(
-                    read_lengths=read_lengths,
-                    output=figures_dir / "size_similarity.png",
-                )
-                consensus_lib.visualize_raw_signal_matrix(
-                    directed_signals=directed_signals,
-                    all_read_names=sim_read_names,
-                    output=figures_dir / "raw_signal_matrix.png",
-                )
-                consensus_lib.visualize_normalized_similarity_matrix(
-                    similarity_matrix=similarity_matrix,
-                    read_names=sim_read_names,
-                    output=figures_dir / "normalized_similarity_matrix.png",
-                )
-
-            # Detect outlier reads
-            outliers = consensus_lib.detect_outlier_reads(
-                similarity=similarity_matrix,
-                read_names=sim_read_names,
-                read_lengths=read_lengths,
-                n_clusters=partitions,
-            )
-            isolated = list(outliers)
-            # Add reads that were excluded during AVA subsampling
-            isolated.extend(excluded_reads)
-            outlier_set = set(outliers)
-            well_connected = [r for r in sim_read_names if r not in outlier_set]
-            log.debug(
-                f"Well-connected reads: {len(well_connected)}, Outlier reads: {len(isolated)}"
-            )
-
-            if len(well_connected) < partitions:
-                effective_partitions = max(1, len(well_connected))
-            else:
-                effective_partitions = partitions
-            log.debug(
-                f"Effective number of clusters for spectral clustering: {effective_partitions}. Original requested partitions: {partitions}"
-            )
-
-            # Cluster well-connected reads using their sub-matrix
-            if len(well_connected) > 1:
-                wc_indices = [
-                    i
-                    for i, name in enumerate(sim_read_names)
-                    if name not in outlier_set
-                ]
-                wc_similarity = similarity_matrix[np.ix_(wc_indices, wc_indices)]
-                clustering_result = partition_reads_spectral(
-                    similarity_matrix=wc_similarity,
-                    read_names=well_connected,
-                    n_clusters=effective_partitions,
-                )
-            else:
-                clustering_result = {well_connected[0]: 0} if well_connected else {}
-
-            if figures_dir is not None:
-                _cluster_palette = [
-                    "#e41a1c",
-                    "#377eb8",
-                    "#4daf4a",
-                    "#984ea3",
-                    "#ff7f00",
-                    "#a65628",
-                    "#f781bf",
-                ]
-                node_colors: dict[str, str] = {
-                    name: _cluster_palette[cid % len(_cluster_palette)]
-                    for name, cid in clustering_result.items()
-                }
-                for name in isolated:
-                    node_colors[name] = "#aaaaaa"
-                consensus_lib.visualize_similarity_graph(
-                    similarity_matrix=similarity_matrix,
-                    read_names=sim_read_names,
-                    output=figures_dir / "similarity_graph.png",
-                    node_colors=node_colors,
-                )
-
-            # 3. Proceed with consensus generation for each cluster
-            for cluster_id in set(clustering_result.values()):
-                chosen_reads = [
-                    read for read, cid in clustering_result.items() if cid == cluster_id
-                ]
-                consensus_fasta = tempfile.NamedTemporaryFile(
-                    dir=tmp_dir,
-                    prefix="consensus.",
-                    suffix=".fasta",
-                    delete=False if tmp_dir else True,
-                )
-                reads_fasta = tempfile.NamedTemporaryFile(
-                    dir=tmp_dir,
-                    prefix="reads.",
-                    suffix=".fasta",
-                    delete=False if tmp_dir else True,
-                )
-                with open(reads_fasta.name, "w") as f:
-                    SeqIO.write(
-                        [pool[readname] for readname in chosen_reads], f, "fasta"
-                    )
-                consensus_name = f"{min(crIDs)}.{cluster_id}"
-
-                # Find centroid read for racon
-                _pairwise_aln_lengths = pairwise_alignment_lengths(
-                    ava_alignments=all_vs_all_alignments, read_names=sim_read_names
-                )
-
-                _representative = (
-                    find_representative_read(
-                        similarity_matrix=similarity_matrix,
-                        pairwise_alignment_lengths_matrix=_pairwise_aln_lengths,
-                        sim_read_names=sim_read_names,
-                        cluster_read_names=chosen_reads,
-                    )
-                    if consensus_method == "racon"
-                    else None
-                )
-
-                consensus_sequence: str | None = assemble_consensus(
-                    lamassemble_mat=lamassemble_mat,
-                    name=consensus_name,
-                    reads_fasta=Path(reads_fasta.name),
-                    consensus_fasta_path=Path(consensus_fasta.name),
-                    threads=threads,
-                    timeout=timeout,
-                    method=consensus_method,
-                    representative_read=_representative,
-                    tmp_dir_path=tmp_dir_path,
-                    verbose=verbose,
-                )
-
-                if consensus_sequence is None:
-                    log.warning(
-                        f"consensus assembly failed for cluster {cluster_id} with {len(chosen_reads)} reads. Skipping this cluster."
-                    )
-                    # add the chosen reads to the isolated reads
-                    isolated.extend(chosen_reads)
-                    continue
-
-                if result is None:
-                    result = {}
-                consensus = final_consensus(
-                    samplename=samplename,
-                    min_indel_size=8,
-                    min_bnd_size=100,
-                    reads_fasta=Path(reads_fasta.name),
-                    consensus_fasta_path=Path(consensus_fasta.name),
-                    consensus_sequence=consensus_sequence,
-                    ID=consensus_name,
-                    crIDs=crIDs,
-                    original_regions=[
-                        (cr.chr, cr.referenceStart, cr.referenceEnd)
-                        for cr in candidate_regions.values()
-                    ],
-                    threads=threads,
-                    verbose=verbose,
-                    tmp_dir_path=Path(tmp_dir),
-                )
-                if consensus is not None:
-                    result[consensus_name] = consensus
-                else:
-                    log.warning(
-                        f"final consensus generation failed for cluster {cluster_id} with {len(chosen_reads)} reads. Skipping this cluster."
-                    )
-                    # add the chosen reads to the isolated reads
-                    isolated.extend(chosen_reads)
-                    continue
-            # if there is no cluster, but only isolated reads, try to rescue them by trying to create a consensus from them
-            # write all isolated reads to one fasta file
-            # create a tmp consensus fasta file
-            if len(isolated) > 0 and result is None or len(result) == 0:
-                log.info(
-                    f"Trying to rescue {len(isolated)} isolated reads by creating one consensus from them."
-                )
-                consensus_fasta = tempfile.NamedTemporaryFile(
-                    dir=tmp_dir,
-                    prefix="consensus.isolated.",
-                    suffix=".fasta",
-                    delete=False if tmp_dir else True,
-                )
-                reads_fasta = tempfile.NamedTemporaryFile(
-                    dir=tmp_dir,
-                    prefix="reads.isolated.",
-                    suffix=".fasta",
-                    delete=False if tmp_dir else True,
-                )
-                with open(reads_fasta.name, "w") as f:
-                    SeqIO.write(
-                        [pool[readname] for readname in isolated if readname in pool],
-                        f,
-                        "fasta",
-                    )
-                consensus_name = f"{min(crIDs)}.isolated"
-
-                # Find centroid read for racon (isolated reads)
-                _isolated_in_pool = [r for r in isolated if r in pool]
-                _representative = (
-                    find_representative_read(
-                        similarity_matrix=similarity_matrix,
-                        sim_read_names=sim_read_names,
-                        cluster_read_names=_isolated_in_pool,
-                        pairwise_alignment_lengths_matrix=pairwise_alignment_lengths(
-                            ava_alignments=all_vs_all_alignments,
-                            read_names=sim_read_names,
-                        ),
-                    )
-                    if consensus_method == "racon" and len(_isolated_in_pool) > 0
-                    else None
-                )
-
-                consensus_sequence: str | None = assemble_consensus(
-                    lamassemble_mat=lamassemble_mat,
-                    name=consensus_name,
-                    reads_fasta=Path(reads_fasta.name),
-                    consensus_fasta_path=Path(consensus_fasta.name),
-                    threads=threads,
-                    timeout=timeout,
-                    method=consensus_method,
-                    representative_read=_representative,
-                    tmp_dir_path=tmp_dir_path,
-                    verbose=verbose,
-                )
-
-                if consensus_sequence is not None:
-                    if result is None:
-                        result = {}
-                    consensus = final_consensus(
-                        samplename=samplename,
-                        min_indel_size=8,
-                        min_bnd_size=100,
-                        reads_fasta=Path(reads_fasta.name),
-                        consensus_fasta_path=Path(consensus_fasta.name),
-                        consensus_sequence=consensus_sequence,
-                        ID=consensus_name,
-                        crIDs=crIDs,
-                        original_regions=[
-                            (cr.chr, cr.referenceStart, cr.referenceEnd)
-                            for cr in candidate_regions.values()
-                        ],
-                        threads=threads,
-                        verbose=verbose,
-                        tmp_dir_path=Path(tmp_dir),
-                    )
-                    if consensus is not None:
-                        result[consensus_name] = consensus
-                    else:
-                        log.warning(
-                            f"final consensus generation failed for isolated reads with {len(isolated)} reads. Returning None."
-                        )
-                else:
-                    log.warning(
-                        f"consensus assembly failed for isolated reads with {len(isolated)} reads. Returning None."
-                    )
-
-    except Exception as e:
-        log.warning(
-            f"consensus while clustering failed with exception: {e}. Returning None."
+    def write_reads(
+        self, reads_fasta: Path, chosen: list[str], pool: dict[str, SeqRecord], name: str
+    ) -> Path:
+        """The FASTA to assemble the reads `chosen` (all written to
+        `reads_fasta`) from: `reads_fasta` itself, or the capped subset
+        written next to it. All reads still go to ``final_consensus``."""
+        subset = assembly_reads(chosen, self.spans, self.max_reads)
+        if len(subset) == len(chosen):
+            return reads_fasta
+        log.info(
+            f"assembling {name} from {len(subset)} of {len(chosen)} reads "
+            f"(--assembly-max-reads {self.max_reads})"
         )
-    return result
+        path = reads_fasta.with_name(reads_fasta.stem + ".assembly.fasta")
+        with open(path, "w") as f:
+            SeqIO.write([pool[rn] for rn in subset], f, "fasta")
+        return path
 
 
-def consensus_while_clustering_with_kmeans(
+def consensus_from_clusters(
     samplename: str,
-    dict_summed_indels: dict[str, list[int]],
-    lamassemble_mat: Path | str | None,
+    clusters: dict[int, list[str]],
     pool: dict[str, SeqRecord],
     candidate_regions: dict[int, datatypes.CandidateRegion],
-    max_k: int,
-    variance_threshold: float,
-    distance_threshold: float,
+    lamassemble_mat: Path | str | None,
     consensus_method: str,
+    meta: dict[int, dict[str, str | int | float]],
     threads: int = 1,
-    tmp_dir_path: Path | None = None,
+    tmp_dir_path: Path | str | None = None,
     timeout: int = 120,
     verbose: bool = False,
+    read_cap: AssemblyReadCap | None = None,
 ) -> dict[str, consensus_class.Consensus] | None:
-    """Cluster reads by their summed indel distribution using KMeans and assemble consensus per cluster.
+    """Assemble one consensus per given read cluster.
 
-    If there is a very clear separation in dict_summed_indels (2 dimensions: sum insertions,
-    sum deletions), the all-vs-all alignment step can be skipped and reads can be directly
-    assembled per cluster.
-
-    The variance within a cluster should be low (below variance_threshold), and the distance
-    between the cluster centroids should be high (above distance_threshold).
-
-    Returns None if no good clustering is found (caller should fall back to
-    consensus_while_clustering).
+    ``meta[cluster_id]`` is stored as the consensus' ``clustering_meta_data``.
+    Reads of a cluster whose assembly fails are left unused (they are re-added
+    to the other consensuses by alignment later).
     """
     crIDs = [cr.crID for cr in candidate_regions.values()]
-
-    # Need at least 2 reads for meaningful clustering
-    if len(dict_summed_indels) < 2:
-        log.debug("Not enough reads for KMeans clustering. Returning None.")
-        return None
-
-    # Filter out reads whose sequence length is an outlier.
-    # Uses the same gap-based approach as consensus_lib._outlier_reads_by_length:
-    # reads are sorted by length, gaps exceeding `length_factor` start a new
-    # cluster, and clusters smaller than a threshold are flagged as outliers.
-    read_lengths = {rn: len(pool[rn].seq) for rn in dict_summed_indels if rn in pool}
-    size_outliers: set[str] = set()
-    if len(read_lengths) >= 3:
-        length_factor = 1.2
-        sorted_by_len = sorted(read_lengths, key=lambda r: read_lengths[r])
-        clusters: list[list[str]] = [[sorted_by_len[0]]]
-        for i in range(1, len(sorted_by_len)):
-            prev_len = read_lengths[sorted_by_len[i - 1]]
-            curr_len = read_lengths[sorted_by_len[i]]
-            if prev_len > 0 and curr_len / prev_len > length_factor:
-                clusters.append([])
-            clusters[-1].append(sorted_by_len[i])
-        min_cluster_size = max(2, int(np.sqrt(len(read_lengths) / max(max_k, 1))))
-        for cluster in clusters:
-            if len(cluster) < min_cluster_size:
-                size_outliers.update(cluster)
-        if size_outliers:
-            log.info(
-                f"KMeans: filtered {len(size_outliers)} size-outlier read(s): "
-                f"{sorted(size_outliers)}"
-            )
-
-    # Build the feature matrix: each read has [sum_insertions, sum_deletions]
-    readnames = sorted(
-        rn for rn in dict_summed_indels.keys() if rn not in size_outliers
-    )
-
-    if len(readnames) < 2:
-        log.debug(
-            "Not enough reads after size-outlier filtering for KMeans clustering. Returning None."
-        )
-        return None
-
-    X = np.array([dict_summed_indels[rn] for rn in readnames], dtype=np.float64)
-
-    # 1) Try KMeans clustering with k = 1 .. max_k
-    #    Greedily pick the first k where intra-cluster variance is low
-    #    and inter-cluster distance is high.
-    chosen_k: int | None = None
-    chosen_labels: np.ndarray | None = None
-
-    for k in range(1, max_k + 1):
-        if k > len(readnames):
-            break
-
-        kmeans = KMeans(n_clusters=k, n_init=10, random_state=42)
-        labels = kmeans.fit_predict(X)
-        centroids = kmeans.cluster_centers_
-
-        # Compute max intra-cluster variance (Euclidean distance from points to centroid)
-        max_intra_variance = 0.0
-        for cluster_id in range(k):
-            mask = labels == cluster_id
-            if mask.sum() == 0:
-                continue
-            cluster_points = X[mask]
-            distances = np.linalg.norm(cluster_points - centroids[cluster_id], axis=1)
-            cluster_variance = np.mean(distances)
-            max_intra_variance = max(max_intra_variance, cluster_variance)
-
-        # Compute min inter-cluster distance between centroids
-        min_inter_distance = float("inf")
-        if k > 1:
-            for i in range(k):
-                for j in range(i + 1, k):
-                    d = np.linalg.norm(centroids[i] - centroids[j])
-                    min_inter_distance = min(min_inter_distance, d)
-        else:
-            min_inter_distance = 0.0
-
-        if verbose:
-            log.info(
-                f"KMeans k={k}: max_intra_variance={max_intra_variance:.2f}, "
-                f"min_inter_distance={min_inter_distance:.2f}"
-            )
-
-        # For k=1, accept if variance is low (homogeneous pool)
-        # Apply a stricter threshold (half) so that a single cluster is only
-        # accepted when the reads are truly homogeneous.
-        if k == 1:
-            if max_intra_variance <= variance_threshold / 2.0:
-                chosen_k = 1
-                chosen_labels = labels
-                break
-            # variance too high with k=1 -> try splitting
-            continue
-
-        # For k>1, require low variance AND high inter-cluster separation
-        if (
-            max_intra_variance <= variance_threshold
-            and min_inter_distance >= distance_threshold
-        ):
-            chosen_k = k
-            chosen_labels = labels
-            break
-
-    if chosen_k is None or chosen_labels is None:
-        log.debug(
-            f"No suitable KMeans clustering found for k=1..{max_k}. Returning None."
-        )
-        return None
-
-    if verbose:
-        log.info(f"Chosen KMeans clustering with k={chosen_k}")
-        for i, rn in enumerate(readnames):
-            log.info(
-                f"  {rn}: cluster={chosen_labels[i]}, "
-                f"ins={dict_summed_indels[rn][0]}, del={dict_summed_indels[rn][1]}"
-            )
-
-    # 2) Assemble consensus for each cluster
-    result: dict[str, consensus_class.Consensus] | None = None
-    failed_reads: list[str] = []  # list(size_outliers)
-
+    original_regions = [
+        (cr.chr, cr.referenceStart, cr.referenceEnd)
+        for cr in candidate_regions.values()
+    ]
+    result: dict[str, consensus_class.Consensus] = {}
     try:
-        with tempfile.TemporaryDirectory(
-            dir=tmp_dir_path, delete=False if tmp_dir_path else True
-        ) as tmp_dir:
-            for cluster_id in range(chosen_k):
-                chosen_reads = [
-                    rn
-                    for rn, label in zip(readnames, chosen_labels, strict=True)
-                    if label == cluster_id
-                ]
-                if len(chosen_reads) == 0:
+        with tempfile.TemporaryDirectory(dir=tmp_dir_path) as tmp_dir:
+            for cluster_id, readnames in sorted(clusters.items()):
+                chosen = [rn for rn in readnames if rn in pool]
+                if len(chosen) == 0:
                     continue
-
-                # Filter to reads that are actually in the pool
-                chosen_reads = [rn for rn in chosen_reads if rn in pool]
-                if len(chosen_reads) == 0:
-                    continue
-
-                consensus_fasta = tempfile.NamedTemporaryFile(
-                    dir=tmp_dir,
-                    prefix=f"consensus.kmeans.{cluster_id}.",
-                    suffix=".fasta",
-                    delete=False if tmp_dir_path else True,
-                )
-                reads_fasta = tempfile.NamedTemporaryFile(
-                    dir=tmp_dir,
-                    prefix=f"reads.kmeans.{cluster_id}.",
-                    suffix=".fasta",
-                    delete=False if tmp_dir_path else True,
-                )
-                with open(reads_fasta.name, "w") as f:
-                    SeqIO.write(
-                        [pool[readname] for readname in chosen_reads], f, "fasta"
-                    )
+                consensus_fasta = Path(tmp_dir) / f"consensus.phased.{cluster_id}.fasta"
+                reads_fasta = Path(tmp_dir) / f"reads.phased.{cluster_id}.fasta"
+                with open(reads_fasta, "w") as f:
+                    SeqIO.write([pool[rn] for rn in chosen], f, "fasta")
                 consensus_name = f"{min(crIDs)}.{cluster_id}"
-
-                consensus_sequence: str | None = assemble_consensus(
-                    lamassemble_mat=lamassemble_mat,
-                    name=consensus_name,
-                    reads_fasta=Path(reads_fasta.name),
-                    consensus_fasta_path=Path(consensus_fasta.name),
-                    threads=threads,
-                    timeout=timeout,
-                    method=consensus_method,
-                    representative_read=None,
-                    verbose=verbose,
-                )
-
-                if consensus_sequence is None:
-                    log.warning(
-                        f"consensus assembly failed for KMeans cluster {cluster_id} "
-                        f"with {len(chosen_reads)} reads. Skipping this cluster."
+                assembly_fasta = reads_fasta
+                if read_cap is not None:
+                    assembly_fasta = read_cap.write_reads(
+                        reads_fasta, chosen, pool, consensus_name
                     )
-                    failed_reads.extend(chosen_reads)
-                    continue
-
-                if result is None:
-                    result = {}
-                consensus = final_consensus(
-                    samplename=samplename,
-                    min_indel_size=8,
-                    min_bnd_size=100,
-                    reads_fasta=Path(reads_fasta.name),
-                    consensus_fasta_path=Path(consensus_fasta.name),
-                    consensus_sequence=consensus_sequence,
-                    ID=consensus_name,
-                    crIDs=crIDs,
-                    original_regions=[
-                        (cr.chr, cr.referenceStart, cr.referenceEnd)
-                        for cr in candidate_regions.values()
-                    ],
-                    threads=threads,
-                    verbose=verbose,
-                    tmp_dir_path=Path(tmp_dir),
-                )
-                if consensus is not None:
-                    result[consensus_name] = consensus
-                else:
-                    log.warning(
-                        f"final consensus generation failed for KMeans cluster {cluster_id} "
-                        f"with {len(chosen_reads)} reads. Skipping this cluster."
-                    )
-                    failed_reads.extend(chosen_reads)
-                    continue
-
-            # Try to rescue failed reads by assembling them into one consensus
-            if len(failed_reads) > 0 and (result is None or len(result) == 0):
-                log.info(
-                    f"Trying to rescue {len(failed_reads)} failed reads from KMeans "
-                    f"clustering by creating one consensus from them."
-                )
-                consensus_fasta = tempfile.NamedTemporaryFile(
-                    dir=tmp_dir,
-                    prefix="consensus.kmeans.rescue.",
-                    suffix=".fasta",
-                    delete=False if tmp_dir_path else True,
-                )
-                reads_fasta = tempfile.NamedTemporaryFile(
-                    dir=tmp_dir,
-                    prefix="reads.kmeans.rescue.",
-                    suffix=".fasta",
-                    delete=False if tmp_dir_path else True,
-                )
-                rescue_reads = [rn for rn in failed_reads if rn in pool]
-                with open(reads_fasta.name, "w") as f:
-                    SeqIO.write(
-                        [pool[readname] for readname in rescue_reads], f, "fasta"
-                    )
-                consensus_name = f"{min(crIDs)}.rescue"
-
                 consensus_sequence = assemble_consensus(
                     lamassemble_mat=lamassemble_mat,
                     name=consensus_name,
-                    reads_fasta=Path(reads_fasta.name),
-                    consensus_fasta_path=Path(consensus_fasta.name),
+                    reads_fasta=assembly_fasta,
+                    consensus_fasta_path=consensus_fasta,
                     threads=threads,
                     timeout=timeout,
                     method=consensus_method,
                     representative_read=None,
                     verbose=verbose,
                 )
-
-                if consensus_sequence is not None:
-                    if result is None:
-                        result = {}
-                    consensus = final_consensus(
-                        samplename=samplename,
-                        min_indel_size=8,
-                        min_bnd_size=100,
-                        reads_fasta=Path(reads_fasta.name),
-                        consensus_fasta_path=Path(consensus_fasta.name),
-                        consensus_sequence=consensus_sequence,
-                        ID=consensus_name,
-                        crIDs=crIDs,
-                        original_regions=[
-                            (cr.chr, cr.referenceStart, cr.referenceEnd)
-                            for cr in candidate_regions.values()
-                        ],
-                        threads=threads,
-                        verbose=verbose,
-                        tmp_dir_path=Path(tmp_dir),
-                    )
-                    if consensus is not None:
-                        result[consensus_name] = consensus
-                    else:
-                        log.warning(
-                            f"final consensus generation failed for rescue reads "
-                            f"with {len(rescue_reads)} reads. Returning None."
-                        )
-                else:
+                if consensus_sequence is None:
                     log.warning(
-                        f"consensus assembly failed for rescue reads "
-                        f"with {len(rescue_reads)} reads. Returning None."
+                        f"consensus assembly failed for phased cluster {cluster_id} "
+                        f"with {len(chosen)} reads. Skipping this cluster."
                     )
-
+                    continue
+                consensus = final_consensus(
+                    reads_fasta=reads_fasta,
+                    consensus_fasta_path=consensus_fasta,
+                    consensus_sequence=consensus_sequence,
+                    ID=consensus_name,
+                    crIDs=crIDs,
+                    original_regions=original_regions,
+                    threads=threads,
+                    verbose=verbose,
+                )
+                if consensus is None:
+                    log.warning(
+                        f"final consensus generation failed for phased cluster "
+                        f"{cluster_id} with {len(chosen)} reads. Skipping this cluster."
+                    )
+                    continue
+                # a fresh dict: the attrs default is shared between instances
+                consensus.clustering_meta_data = dict(meta.get(cluster_id, {}))
+                result[consensus_name] = consensus
     except Exception as e:
-        log.warning(
-            f"consensus_while_clustering_with_kmeans failed with exception: {e}. Returning None."
-        )
+        log.warning(f"consensus_from_clusters failed with exception: {e}. Returning None.")
         return None
+    return result or None
 
-    return result
+
+def orient_reads_to_reference(
+    reads: dict[str, SeqRecord],
+    alns: dict[int, list[pysam.AlignedSegment]],
+) -> dict[str, SeqRecord]:
+    """Reads in the reference's forward orientation.
+
+    The strand of a read is that of its first alignment in the candidate
+    regions (the one ``trim_reads`` cuts it by). With all reads on one strand
+    every all-vs-all pair aligns forward, so alignment gaps in ambiguous
+    sequence (homopolymers) are placed consistently across the reads.
+
+    When a read aligns on both strands (an inversion), the first alignment can
+    be the inverted fragment, and a read whose flanks are too short to align
+    has only that one. Then the reads are oriented by shared k-mers instead,
+    and the strand most reads' first alignments agree with is kept.
+    """
+    reverse: dict[str, bool] = {}
+    strands: dict[str, set[bool]] = {}
+    for crID in alns:
+        for aln in alns[crID]:
+            reverse.setdefault(aln.query_name, aln.is_reverse)
+            strands.setdefault(aln.query_name, set()).add(aln.is_reverse)
+    names = list(reads)
+    flip = [reverse.get(rn, False) for rn in names]
+    if any(len(strands.get(rn, ())) > 1 for rn in names):
+        seqs = [
+            str(reads[rn].seq.reverse_complement() if f else reads[rn].seq)
+            for rn, f in zip(names, flip, strict=True)
+        ]
+        by_kmers = lamassemble.orient_by_kmers(seqs)
+        if 2 * sum(by_kmers) > len(by_kmers):
+            by_kmers = [not k for k in by_kmers]
+        flip = [f != k for f, k in zip(flip, by_kmers, strict=True)]
+    return {
+        rn: (
+            reads[rn].reverse_complement(id=True, name=True, description=True)
+            if f
+            else reads[rn]
+        )
+        for rn, f in zip(names, flip, strict=True)
+    }
+
+
+def consensus_while_phasing(
+    samplename: str,
+    alns: dict[int, list[pysam.AlignedSegment]],
+    read_records: dict[str, SeqRecord],
+    cutreads: dict[str, SeqRecord],
+    candidate_regions: dict[int, datatypes.CandidateRegion],
+    buffer_clipped_length: int,
+    lamassemble_mat: Path | str | None,
+    consensus_method: str,
+    phasing_flank: int,
+    threads: int = 1,
+    tmp_dir_path: Path | str | None = None,
+    timeout: int = 120,
+    verbose: bool = False,
+    read_cap: AssemblyReadCap | None = None,
+    phasing_cache: dict | None = None,
+    phasing_sites: str = "ava",
+    ref_fasta: pysam.FastaFile | None = None,
+) -> dict[str, consensus_class.Consensus] | None:
+    """One consensus per haplotype found by read phasing.
+
+    The reads are phased on their pieces cut to the candidate regions +-
+    ``phasing_flank`` (see ``read_phasing``); the number of consensuses is the
+    number of alleles the phasing finds, not the local copy number.  Each
+    consensus is still assembled from the reads cut to the candidate regions.
+    When the phasing finds fewer than two alleles, one consensus is assembled
+    from all reads.
+
+    ``phasing_cache`` (one dict per container, kept across its escalation
+    levels) holds the phasing of a level whose assembly then timed out, so the
+    next level does not phase the same reads again.
+
+    ``phasing_sites`` "reference" (ablation, needs ``ref_fasta``) takes the
+    phasing's sites from the reads' reference alignments instead of their
+    all-vs-all alignments (``ref_read_phasing``); "tiered" keeps that result
+    when ``ref_read_phasing.accept_reference`` does and phases the rest by
+    the all-vs-all alignments.
+    """
+    # the sites the phasing used, recorded in the metadata unless always "ava"
+    def sites_meta(used_sites: str) -> str | None:
+        return None if phasing_sites == "ava" else used_sites
+
+    if phasing_cache is not None and "phasing" in phasing_cache:
+        phasing, used_sites, seconds = phasing_cache["phasing"]
+        log.info(f"read phasing: reused from the previous level ({seconds:.1f} s saved)")
+        return _consensus_from_phasing(
+            phasing, samplename, cutreads, candidate_regions, lamassemble_mat,
+            consensus_method, threads, tmp_dir_path, timeout,
+            verbose, read_cap, sites_meta(used_sites),
+        )  # fmt: skip
+    started = time.monotonic()
+    intervals = get_read_alignment_intervals_in_cr(
+        crs=list(candidate_regions.values()),
+        dict_alignments=alns,
+        buffer_clipped_length=buffer_clipped_length,
+        flank=phasing_flank,
+    )
+    phasing_reads = trim_reads(
+        dict_alignments=alns,
+        intervals=get_max_extents_of_read_alignments_on_cr(intervals),
+        read_records=read_records,
+    )
+    phasing_reads = {rn: rec for rn, rec in phasing_reads.items() if rn in cutreads}
+    phasing = None
+    used_sites = "ava"
+    if phasing_sites in ("reference", "tiered"):
+        if ref_fasta is None:
+            raise ValueError(f"--phasing-sites {phasing_sites} needs the reference FASTA")
+        crs = sorted(candidate_regions.values(), key=lambda cr: (cr.chr, cr.referenceStart))
+        chrom = crs[0].chr
+        on_chr = [cr for cr in crs if cr.chr == chrom]
+        phasing = ref_read_phasing.phase_reads_reference(
+            reads=phasing_reads,
+            alns=[a for alnlist in alns.values() for a in alnlist],
+            ref=ref_fasta,
+            chrom=chrom,
+            start=min(cr.referenceStart for cr in on_chr),
+            end=max(cr.referenceEnd for cr in on_chr),
+            flank=phasing_flank,
+        )
+        used_sites = "reference"
+        if phasing_sites == "tiered" and not ref_read_phasing.accept_reference(phasing):
+            phasing = None
+    if phasing is None:
+        used_sites = "ava"
+        phasing = read_phasing.phase_reads(
+            reads=orient_reads_to_reference(phasing_reads, alns),
+            threads=threads,
+            timeout=timeout,
+            tmp_dir_path=tmp_dir_path,
+        )
+    if phasing_cache is not None:
+        phasing_cache["phasing"] = (phasing, used_sites, time.monotonic() - started)
+    return _consensus_from_phasing(
+        phasing, samplename, cutreads, candidate_regions, lamassemble_mat,
+        consensus_method, threads, tmp_dir_path, timeout,
+        verbose, read_cap, sites_meta(used_sites),
+    )  # fmt: skip
+
+
+def _consensus_from_phasing(
+    phasing: read_phasing.PhasingResult,
+    samplename: str,
+    cutreads: dict[str, SeqRecord],
+    candidate_regions: dict[int, datatypes.CandidateRegion],
+    lamassemble_mat: Path | str | None,
+    consensus_method: str,
+    threads: int,
+    tmp_dir_path: Path | str | None,
+    timeout: int,
+    verbose: bool,
+    read_cap: AssemblyReadCap | None,
+    phasing_sites_used: str | None = None,
+) -> dict[str, consensus_class.Consensus] | None:
+    """The consensuses of `consensus_while_phasing` from its phasing."""
+    base_meta: dict[str, str | int | float] = {
+        "method": "phased",
+        "phasing_status": phasing.status,
+        "n_alleles": phasing.n_alleles,
+        "n_snv_sites": phasing.n_snv_sites,
+        "n_sv_sites": phasing.n_sv_sites,
+        "n_low_quality": len(phasing.low_quality),
+        "n_unassigned": len(phasing.unassigned),
+    }
+    if phasing_sites_used is not None:
+        base_meta["phasing_sites"] = phasing_sites_used
+    if phasing.status == "phased":
+        clusters = phasing.clusters()
+    else:
+        low_quality = set(phasing.low_quality)
+        clusters = {0: sorted(rn for rn in cutreads if rn not in low_quality)}
+        base_meta["method"] = "phased_single"
+    meta = {
+        cid: base_meta | {"haplotype": cid, "n_reads_phased": len(rns)}
+        for cid, rns in clusters.items()
+    }
+    return consensus_from_clusters(
+        samplename=samplename,
+        clusters=clusters,
+        pool=cutreads,
+        candidate_regions=candidate_regions,
+        lamassemble_mat=lamassemble_mat,
+        consensus_method=consensus_method,
+        meta=meta,
+        threads=threads,
+        tmp_dir_path=tmp_dir_path,
+        timeout=timeout,
+        verbose=verbose,
+        read_cap=read_cap,
+    )
 
 
 def add_unaligned_reads_to_consensuses_inplace(
-    samplename: str,
     consensus_objects: dict[str, consensus_class.Consensus],
     pool: dict[str, SeqRecord],
-    min_indel_size: int,
-    min_bnd_size: int,
 ) -> None:
     """Inplace: Add all reads that are not used in any consensus object to the consensus object that they align best to."""
-    """A read is not added to a consensus if its SV signals are significantly more than all already added reads."""
     assert len(consensus_objects) > 0, (
         "consensus_sequences must contain at least one consensus object"
     )
@@ -2083,52 +1658,37 @@ def add_unaligned_reads_to_consensuses_inplace(
         with open(tmp_reads.name, "w") as f:
             SeqIO.write(pool.values(), f, "fasta")
         # align all reads to all consensus sequences
-        tmp_alignments = tempfile.NamedTemporaryFile(
-            prefix="tmp_alignments.", suffix=".bam", dir=tmp_dir, delete=True
-        )
-        util.align_reads_with_minimap(
+        records = util.align_reads_with_minimap_paf(
             reference=tmp_consensus.name,
             reads=tmp_reads.name,
-            bamout=tmp_alignments.name,
             threads=1,
             tech="map-ont",
-            aln_args="  --secondary=no --sam-hit-only -U 25,75 -H",
+            aln_args=UNUSED_READS_TO_CONSENSUS_ALN_ARGS,
         )
 
-        # for each alignment, choose the primary alignment's reference name to re-distribute the read to the consensus object
-        redistribution: dict[str, str] = {}  # {readname:consensusID}
-        with pysam.AlignmentFile(tmp_alignments.name, mode="r") as aln_file:
-            alns = list(aln_file)
-        for aln in alns:
-            if aln.is_unmapped:
-                continue
-            if aln.is_supplementary:
-                continue
-            readname = aln.query_name
-            consensusID = aln.reference_name
-            if readname in redistribution:
-                log.warning(
-                    f"read {readname} already assigned to consensus {redistribution[readname]}. Skipping additional alignment to {consensusID}."
-                )
-                continue
-            redistribution[readname] = consensusID
+    # choose the primary alignment's consensus to re-distribute the read to. PAF
+    # has no supplementary flag; the primary is the first record of each read.
+    redistribution: dict[str, str] = {}  # {readname:consensusID}
+    for record in records:
+        if record.query_name not in redistribution:
+            redistribution[record.query_name] = record.target_name
 
-        for consensusID, consensus in consensus_objects.items():
-            assigned_alignments = [
-                aln
-                for aln in alns
-                if aln.query_name in redistribution
-                and redistribution[aln.query_name] == consensusID
-            ]
-            if len(assigned_alignments) == 0:
-                continue
-            add_cutread_alignments_to_consensus_inplace(
-                alns=assigned_alignments,
-                consensus=consensus,
-                min_indel_size=min_indel_size,
-                min_bnd_size=min_bnd_size,
-                samplename=samplename,
-            )
+    # coordinate order of the records, as in a sorted BAM
+    target_order = {consensusID: i for i, consensusID in enumerate(consensus_objects)}
+    for consensusID, consensus in consensus_objects.items():
+        # all records of the reads assigned to this consensus (as before, this
+        # includes supplementary records of those reads on other consensuses)
+        assigned = [
+            record
+            for record in records
+            if redistribution.get(record.query_name) == consensusID
+        ]
+        if len(assigned) == 0:
+            continue
+        add_cutread_alignments_to_consensus_inplace(
+            intervals=cutread_intervals_from_paf(assigned, target_order=target_order),
+            consensus=consensus,
+        )
 
 
 # =============================================================================
@@ -2577,168 +2137,328 @@ def parse_description(description: str) -> dict:
     return result
 
 
+#: A padding flank must be at least this long (bp), or as long as the longest
+#: flank on that side of the consensus.
+PADDING_MIN_FLANK = 1000
+#: Flanking reads whose cut read ends within this distance (bp) of the junction
+#: most flanking reads agree on are equally good padding reads.
+PADDING_JUNCTION_TOLERANCE = 50
+#: A read is anchored beyond its cut when one of its reference alignments
+#: continues at least this far (bp) past the cut.
+PADDING_ANCHOR_BP = 100
+
+
+@attrs.frozen
+class PaddingFlank:
+    """The flank of one read on one side of a consensus.
+
+    ``junction`` is where the read's cut read alignment ends on that side of
+    the consensus (its target start on the left, its target end on the right);
+    the flank is the read sequence from that point outward, i.e.
+    ``read[read_start:read_end]`` in the read's original orientation,
+    reverse-complemented when the read aligns to the consensus on the reverse
+    strand. ``anchored``: one of the read's reference alignments continues
+    beyond its cut on that side, so the flank is sequence of the locus, not a
+    clipped (chimeric, foldback) piece of the read.
+    """
+
+    readname: str
+    junction: int
+    read_start: int
+    read_end: int
+    forward: bool
+    anchored: bool = True
+
+    @property
+    def length(self) -> int:
+        return self.read_end - self.read_start
+
+
+def aligned_interval_on_read(aln: pysam.AlignedSegment) -> tuple[int, int]:
+    """The aligned part of a read, in the read's original orientation."""
+    cig = aln.cigartuples
+    left = cig[0][1] if cig[0][0] in (4, 5) else 0
+    right = cig[-1][1] if cig[-1][0] in (4, 5) else 0
+    n = aln.infer_read_length()
+    start, end = left, n - right
+    return (n - end, n - start) if aln.is_reverse else (start, end)
+
+
+def read_anchoring(
+    alns: dict[int, list[pysam.AlignedSegment]],
+    cutreads: dict[str, SeqRecord],
+    read_records: dict[str, SeqRecord],
+    anchor_bp: int = PADDING_ANCHOR_BP,
+) -> dict[str, tuple[bool, bool]]:
+    """{readname: (anchored before the cut, anchored after the cut)} in the
+    read's original orientation: one of the read's alignments in the
+    candidate regions covers at least `anchor_bp` of the read right before the
+    cut start (after the cut end) and reaches the cut."""
+    intervals: dict[str, list[tuple[int, int]]] = {}
+    for alnlist in alns.values():
+        for aln in alnlist:
+            if aln.query_name in cutreads and aln.cigartuples:
+                intervals.setdefault(aln.query_name, []).append(
+                    aligned_interval_on_read(aln)
+                )
+    result: dict[str, tuple[bool, bool]] = {}
+    for readname, cutread in cutreads.items():
+        if readname not in read_records:
+            continue
+        desc = parse_description(cutread.description)
+        cut_start, cut_end = desc["start"], desc["end"]
+        n = len(read_records[readname].seq)
+        ivs = intervals.get(readname, [])
+        before = cut_start > 0 and any(
+            s <= max(0, cut_start - anchor_bp) and e >= cut_start for s, e in ivs
+        )
+        after = cut_end < n and any(
+            s <= cut_end and e >= min(n, cut_end + anchor_bp) for s, e in ivs
+        )
+        result[readname] = (before, after)
+    return result
+
+
+def _align_cutreads_to_consensus(
+    consensus_object: consensus_class.Consensus,
+    cutreads: dict[str, SeqRecord],
+    readnames: list[str],
+    tmp_dir_path: Path | str | None = None,
+) -> list[util.PafRecord]:
+    """PAF records (minimap2 -c, primary and supplementary) of the cut reads
+    `readnames` on the consensus sequence; the query coordinates are those of
+    the cut reads in their original orientation."""
+    if not readnames or not consensus_object.consensus_sequence:
+        return []
+    with tempfile.TemporaryDirectory(dir=tmp_dir_path) as tmp_dir:
+        target = Path(tmp_dir) / "consensus.fasta"
+        reads = Path(tmp_dir) / "cutreads.fasta"
+        with open(target, "w") as f:
+            f.write(f">{consensus_object.ID}\n{consensus_object.consensus_sequence}\n")
+        with open(reads, "w") as f:
+            for readname in readnames:
+                f.write(f">{readname}\n{cutreads[readname].seq}\n")
+        records = util.align_reads_with_minimap_paf(
+            reference=target,
+            reads=reads,
+            aln_args=CUTREAD_TO_CONSENSUS_ALN_ARGS,
+            threads=1,
+        )
+    return [r for r in records if r.target_name == consensus_object.ID]
+
+
+def padding_flanks(
+    records: list[util.PafRecord],
+    cutreads: dict[str, SeqRecord],
+    read_records: dict[str, SeqRecord],
+    anchoring: dict[str, tuple[bool, bool]] | None = None,
+) -> tuple[list[PaddingFlank], list[PaddingFlank]]:
+    """The left and right flanks of the reads aligned to a consensus.
+
+    A read's flank starts exactly where its cut read's alignment to the
+    consensus ends, so a flank joined to the consensus at that junction
+    continues the read without gap or overlap. Reads aligned on both strands
+    of the consensus (foldback or inverted reads) have no flanks: which of
+    their ends continues the locus is unknown. Of a read with several records
+    on one strand, the outermost record on each side gives the flank; such
+    reads are used only when no read with a single record has a flank on that
+    side.
+    """
+    by_read: dict[str, list[util.PafRecord]] = {}
+    for record in records:
+        by_read.setdefault(record.query_name, []).append(record)
+    single: tuple[list[PaddingFlank], list[PaddingFlank]] = ([], [])
+    multi: tuple[list[PaddingFlank], list[PaddingFlank]] = ([], [])
+    for readname in sorted(by_read):
+        recs = by_read[readname]
+        if readname not in read_records or readname not in cutreads:
+            continue
+        if len({r.is_forward for r in recs}) > 1:
+            continue
+        desc = parse_description(cutreads[readname].description)
+        cut_start = desc["start"]
+        n = len(read_records[readname].seq)
+        before, after = (anchoring or {}).get(readname, (True, True))
+        first = min(recs, key=lambda r: (r.target_start, -r.target_end))
+        last = max(recs, key=lambda r: (r.target_end, -r.target_start))
+        forward = first.is_forward
+        # read positions (original orientation) where the alignment of the
+        # first / last record begins and ends
+        if forward:
+            left = PaddingFlank(
+                readname,
+                first.target_start,
+                0,
+                cut_start + first.query_start,
+                True,
+                before,
+            )
+            right = PaddingFlank(
+                readname, last.target_end, cut_start + last.query_end, n, True, after
+            )
+        else:
+            left = PaddingFlank(
+                readname,
+                first.target_start,
+                cut_start + first.query_end,
+                n,
+                False,
+                after,
+            )
+            right = PaddingFlank(
+                readname,
+                last.target_end,
+                0,
+                cut_start + last.query_start,
+                False,
+                before,
+            )
+        group = single if len(recs) == 1 else multi
+        group[0].append(left)
+        group[1].append(right)
+    left_flanks = [f for f in single[0] if f.length > 0] or [
+        f for f in multi[0] if f.length > 0
+    ]
+    right_flanks = [f for f in single[1] if f.length > 0] or [
+        f for f in multi[1] if f.length > 0
+    ]
+    return left_flanks, right_flanks
+
+
+def choose_padding_flank(
+    flanks: list[PaddingFlank],
+    side: str,
+    min_flank: int = PADDING_MIN_FLANK,
+    tolerance: int = PADDING_JUNCTION_TOLERANCE,
+) -> PaddingFlank | None:
+    """The flank that pads one side ("left" or "right") of a consensus.
+
+    Flanks of anchored reads are used when there are any: the flank of a
+    clipped, chimeric or foldback read is not sequence of the locus. Of
+    these, the flanks at least `min_flank` long count (all, if none is).
+    The junction is the outermost one of these anchored reads; a consensus
+    end beyond it was assembled from unanchored reads only (their clipped
+    sequence is cut with them) and is cut off. Without anchored flanks it is
+    where most flanking reads end (the median; on a tie the one farther
+    inside the consensus). Of the reads ending within `tolerance` of the
+    junction, the one with the longest flank pads.
+    """
+    if side not in ("left", "right"):
+        raise ValueError(f"side must be 'left' or 'right', not {side!r}")
+    flanks = [f for f in flanks if f.length > 0]
+    if not flanks:
+        return None
+    anchored = [f for f in flanks if f.anchored]
+    pool = anchored or flanks
+    longest = max(f.length for f in pool)
+    pool = [f for f in pool if f.length >= min(min_flank, longest)]
+    junctions = [f.junction for f in pool]
+    if anchored:
+        agreed = min(junctions) if side == "left" else max(junctions)
+    else:
+        agreed = (
+            statistics.median_high(junctions)
+            if side == "left"
+            else statistics.median_low(junctions)
+        )
+    near = [f for f in pool if abs(f.junction - agreed) <= tolerance]
+    return max(near, key=lambda f: (f.length, f.readname))
+
+
+def _flank_sequence(flank: PaddingFlank, read_records: dict[str, SeqRecord]) -> Seq:
+    seq = read_records[flank.readname].seq[flank.read_start : flank.read_end]
+    return seq if flank.forward else seq.reverse_complement()
+
+
 def create_padding_for_consensus(
     consensus_object: consensus_class.Consensus,
     cutreads: dict[str, SeqRecord],
     read_records: dict[str, SeqRecord],
     max_padding_size: int,
+    anchoring: dict[str, tuple[bool, bool]] | None = None,
+    tmp_dir_path: Path | str | None = None,
 ) -> consensus_class.ConsensusPadding:
-    """Creates a ConsensusPadding object with the padding sequence, the consensus interval on the padded squence, and the read names."""
+    """Pads the consensus with the flanks of two of its reads.
 
-    read_paddings_for_consensus = _get_all_read_padding_intervals(
-        consensus_object=consensus_object, cutreads=cutreads, read_records=read_records
+    The cut reads of the consensus are aligned to it; the left (right) flank
+    is the sequence of a read before (after) the point where its cut read's
+    alignment starts (ends) on the consensus (``padding_flanks``,
+    ``choose_padding_flank``). The core is the consensus between the two
+    junctions: a consensus end beyond the junction, which no anchored
+    flanking read reaches, is trimmed off -- in place: ``consensus_sequence`` and
+    ``intervals_cutread_alignments`` of `consensus_object` are cut to the core
+    (``clustering_meta_data`` records the trimmed bp as ``padding_trim_left``
+    and ``padding_trim_right`` when that happens). So the padded sequence
+    continues each padding read across its junction without gap or overlap.
+
+    `anchoring` ({readname: (before cut, after cut)}, see ``read_anchoring``):
+    which reads align to the reference beyond their cut; without it every
+    read counts as anchored. A side without a flanking read stays unpadded.
+    """
+    consensus_length = len(consensus_object.consensus_sequence)
+    readnames = sorted(
+        rn
+        for rn in consensus_object.get_used_readnames()
+        if rn in cutreads and rn in read_records
     )
-
-    padding_sizes_per_read = _get_padding_sizes_per_read(
-        read_paddings_for_consensus=read_paddings_for_consensus
+    records = _align_cutreads_to_consensus(
+        consensus_object, cutreads, readnames, tmp_dir_path=tmp_dir_path
     )
-
-    padding_reads = _get_padding_read_names_of_consensus(
-        padding_sizes_per_read=padding_sizes_per_read
+    left_flanks, right_flanks = padding_flanks(
+        records, cutreads, read_records, anchoring
     )
-
-    padding_intervals = _get_read_padding_intervals(
-        read_paddings_for_consensus=read_paddings_for_consensus,
-        padding_read_names_of_consensus=padding_reads,
-    )
-    padding = _create_padding_object(
-        cons=consensus_object,
-        read_paddings_for_consensus=read_paddings_for_consensus,
-        padding_reads=padding_reads,
-        padding_intervals=padding_intervals,
-        read_records=read_records,
-        max_padding_size=max_padding_size,
-    )
-    return padding
-
-
-def _get_all_read_padding_intervals(
-    consensus_object: consensus_class.Consensus,
-    cutreads: dict[str, SeqRecord],
-    read_records: dict[str, SeqRecord],
-) -> dict[str, tuple[int, int, int, int, bool]]:
-    """Generates a dict[readname, (min start, max end, cutread length, read length, is_forward)] for all reads in the consensus object."""
-    directions: dict[str, bool] = {
-        readname: forward
-        for start, end, readname, forward in (
-            consensus_object.intervals_cutread_alignments
+    left = choose_padding_flank(left_flanks, "left")
+    right = choose_padding_flank(right_flanks, "right")
+    core_start = left.junction if left else 0
+    core_end = right.junction if right else consensus_length
+    if core_end <= core_start:
+        # the agreed junctions cross: pad both sides from the read covering
+        # most of the consensus
+        by_span = sorted(
+            (r for r in records if r.target_end > r.target_start),
+            key=lambda r: (r.target_end - r.target_start, r.query_name),
         )
-    }
+        left = right = None
+        for record in reversed(by_span):
+            lf = [f for f in left_flanks if f.readname == record.query_name]
+            rf = [f for f in right_flanks if f.readname == record.query_name]
+            if lf and rf and rf[0].junction > lf[0].junction:
+                left, right = lf[0], rf[0]
+                break
+        core_start = left.junction if left else 0
+        core_end = right.junction if right else consensus_length
+    if core_start > 0 or core_end < consensus_length:
+        log.debug(
+            f"padding of consensus {consensus_object.ID}: core trimmed to "
+            f"{core_start}-{core_end} of {consensus_length} bp"
+        )
+        trim_consensus_inplace(consensus_object, core_start, core_end)
+        consensus_object.clustering_meta_data = dict(
+            consensus_object.clustering_meta_data
+        ) | {
+            "padding_trim_left": core_start,
+            "padding_trim_right": consensus_length - core_end,
+        }
 
-    data: dict[str, tuple[int, int]] = {}
-    for cutread in cutreads.values():
-        if cutread.name not in directions.keys():
-            continue
-        cutread_description_dict = parse_description(cutread.description)
-        if cutread.name not in data:
-            data[cutread.name] = (
-                cutread_description_dict["start"],
-                cutread_description_dict["end"],
-            )
-        else:
-            data[cutread.name] = (
-                min(data[cutread.name][0], cutread_description_dict["start"]),
-                max(data[cutread.name][1], cutread_description_dict["end"]),
-            )
-    result: dict[str, tuple[int, int, int, int, bool]] = {}
-    # now add the read length to each entry
-    for readname, (start, end) in data.items():
-        if readname in read_records:
-            read_length = len(read_records[readname].seq)
-            result[readname] = (
-                start,
-                end,
-                end - start,
-                read_length,
-                directions[readname],
-            )
-    return result
-
-
-def _get_padding_sizes_per_read(
-    read_paddings_for_consensus: dict[str, tuple[int, int, int, int, bool]],
-) -> dict[str, tuple[int, int]]:
-    """Generates a dict[readname, (left padding size, right padding size)] for all reads in the consensus object."""
-    """A padding is the sequence that overshoots the cutread alignment on the left and right side (in the orientation of the consensus)."""
-    result: dict[str, tuple[int, int]] = {}
-    for readname, (
-        start,
-        end,
-        _cutread_length,
-        read_length,
-        forward,
-    ) in read_paddings_for_consensus.items():
-        alpha: int = start if forward else read_length - end
-        beta: int = read_length - end if forward else start
-        result[readname] = (alpha, beta)
-    return result
-
-
-def _get_padding_read_names_of_consensus(
-    padding_sizes_per_read: dict[str, tuple[int, int]],
-) -> tuple[str, str]:
-    """Returns the read names of the left and right padding reads."""
-    return (
-        max(padding_sizes_per_read.items(), key=lambda x: x[1][0])[0],
-        max(padding_sizes_per_read.items(), key=lambda x: x[1][1])[0],
+    used_padding_size: int = max(
+        len(consensus_object.consensus_sequence) * 2, max_padding_size
     )
-
-
-def _get_read_padding_intervals(
-    read_paddings_for_consensus: dict[str, tuple[int, int, int, int, bool]],
-    padding_read_names_of_consensus: tuple[str, str],
-) -> tuple[tuple[int, int], tuple[int, int]]:
-    """Returns the left and right intervals on the two padding reads, ignorant toward clipped bases."""
-    left_read, right_read = padding_read_names_of_consensus
-    start, end, cutread_length, read_length, forward = read_paddings_for_consensus[
-        left_read
-    ]
-    left_padding = (0, start) if forward else (end, read_length)
-    start, end, cutread_length, read_length, forward = read_paddings_for_consensus[
-        right_read
-    ]
-    right_padding = (end, read_length) if forward else (0, start)
-    return left_padding, right_padding
-
-
-def _create_padding_object(
-    cons: consensus_class.Consensus,
-    read_paddings_for_consensus: dict[str, tuple[int, int, int, int, bool]],
-    padding_reads: tuple[str, str],
-    padding_intervals: tuple[tuple[int, int], tuple[int, int]],
-    read_records: dict[str, SeqRecord],
-    max_padding_size: int,
-) -> consensus_class.ConsensusPadding:
-    """Creates a new ConsensusPadding object with the padding sequence and the read names."""
-
-    used_padding_size: int = max(len(cons.consensus_sequence) * 2, max_padding_size)
-
-    left_padding: Seq = read_records[padding_reads[0]].seq[
-        padding_intervals[0][0] : padding_intervals[0][1]
-    ]
-    # needs to be reverse complimented if the cutread alignment is reverse
-    if not read_paddings_for_consensus[padding_reads[0]][4]:
-        left_padding = left_padding.reverse_complement()
-    # cap padding length; keep the portion adjacent to the consensus
-    left_padding = left_padding[-used_padding_size:]
-
-    right_padding: Seq = read_records[padding_reads[1]].seq[
-        padding_intervals[1][0] : padding_intervals[1][1]
-    ]
-    # needs to be reverse complimented if the cutread alignment is reverse
-    if not read_paddings_for_consensus[padding_reads[1]][4]:
-        right_padding = right_padding.reverse_complement()
-    # cap padding length; keep the portion adjacent to the consensus
-    right_padding = right_padding[:used_padding_size]
-    # add padding to the consensus sequence
-    padded_consensus_sequence = Seq(
-        left_padding.lower() + cons.consensus_sequence.upper() + right_padding.lower()
+    # keep the portion adjacent to the consensus
+    left_padding = (
+        _flank_sequence(left, read_records)[-used_padding_size:] if left else Seq("")
     )
-
-    new_padding = consensus_class.ConsensusPadding(
-        sequence=str(padded_consensus_sequence),
-        readname_left=padding_reads[0],
-        readname_right=padding_reads[1],
+    right_padding = (
+        _flank_sequence(right, read_records)[:used_padding_size] if right else Seq("")
+    )
+    padded_consensus_sequence = (
+        str(left_padding).lower()
+        + consensus_object.consensus_sequence.upper()
+        + str(right_padding).lower()
+    )
+    return consensus_class.ConsensusPadding(
+        sequence=padded_consensus_sequence,
+        readname_left=left.readname if left else "",
+        readname_right=right.readname if right else "",
         padding_size_left=len(left_padding),
         padding_size_right=len(right_padding),
         consensus_interval_on_sequence_with_padding=(
@@ -2746,7 +2466,25 @@ def _create_padding_object(
             len(padded_consensus_sequence) - len(right_padding),
         ),
     )
-    return new_padding
+
+
+def trim_consensus_inplace(
+    consensus_object: consensus_class.Consensus, start: int, end: int
+) -> None:
+    """Cut the consensus to [start, end): its sequence and the cut-read
+    intervals on it (shifted to the new start, clipped to the new end; an
+    interval outside is dropped)."""
+    if not 0 <= start < end <= len(consensus_object.consensus_sequence):
+        raise ValueError(
+            f"cannot trim consensus {consensus_object.ID} of "
+            f"{len(consensus_object.consensus_sequence)} bp to {start}-{end}"
+        )
+    consensus_object.consensus_sequence = consensus_object.consensus_sequence[start:end]
+    consensus_object.intervals_cutread_alignments = [
+        (max(s, start) - start, min(e, end) - start, readname, forward)
+        for s, e, readname, forward in consensus_object.intervals_cutread_alignments
+        if min(e, end) > max(s, start)
+    ]
 
 
 # =============================================================================
@@ -2800,74 +2538,38 @@ def load_crs_containers_from_db(
     return containers
 
 
-def summed_indel_distribution(
-    alns: dict[int, list[pysam.AlignedSegment]],
-    crs: dict[int, datatypes.CandidateRegion],
-) -> dict[str, list[int]]:
-    # Build an IntervalTree from the candidate regions so we can quickly check
-    # whether a signal falls within any provided region.
-    cr_tree = IntervalTree()
-    for cr in crs.values():
-        if cr.referenceStart < cr.referenceEnd:
-            cr_tree.addi(cr.referenceStart, cr.referenceEnd)
+def unused_signal_reads(
+    crs_dict: dict[int, datatypes.CandidateRegion],
+    cutreads: dict[str, SeqRecord],
+) -> dict[int, list[datatypes.SequenceObject]]:
+    """The cut reads of each CR's SV signals, for a container without consensus.
 
-    rafs: list[datatypes.ReadAlignmentFragment] = []
-    for _crID, alnlist in alns.items():
-        for aln in alnlist:
-            rafs.append(
-                alignments_to_rafs.parse_ReadAlignmentFragment_from_alignment(
-                    alignment=aln,
-                    samplename="None",
-                    min_signal_size=12,
-                    min_bnd_size=100,
-                    filter_density_radius=500,
-                    filter_density_min_bp=30,
-                )
+    A signal read can be missing from cutreads: the read selection
+    (--read-selection-factor) drops reads of crowded CRs before the reads are
+    cut. Such a read is left out (it raised a KeyError before, which failed the
+    whole consensus batch).
+    """
+    dict_unused_reads: dict[int, list[datatypes.SequenceObject]] = {}
+    for cr in crs_dict.values():
+        readnames = sorted({signal.readname for signal in cr.sv_signals})
+        dict_unused_reads[cr.crID] = [
+            datatypes.SequenceObject(
+                id=cutreads[readname].id,
+                name=cutreads[readname].name,
+                sequence=str(cutreads[readname].seq),
+                description=cutreads[readname].description,
+                qualities=cutreads[readname].letter_annotations.get("phred_quality"),
             )
-
-    # create a dict of the form read:sum_signals ({str,int})
-    read_sum_signals: dict[str, int] = {
-        aln.query_name: [0, 0]
-        for aln in [aln for alnlist in alns.values() for aln in alnlist]
-    }
-    # now add all summed insertions, if they exist
-    # only keep signals whose reference position overlaps a candidate region interval
-    for raf in rafs:
-        insertions = [
-            signal.size
-            for signal in raf.SV_signals
-            if signal.sv_type == 0
-            and cr_tree.overlaps(
-                signal.ref_start, max(signal.ref_start + 1, signal.ref_end)
-            )
+            for readname in readnames
+            if readname in cutreads
         ]
-        deletions = [
-            signal.size
-            for signal in raf.SV_signals
-            if signal.sv_type == 1
-            and cr_tree.overlaps(
-                signal.ref_start, max(signal.ref_start + 1, signal.ref_end)
-            )
-        ]
-        if len(insertions) > 0:
-            read_sum_signals[raf.read_name][0] += sum(insertions)
-        if len(deletions) > 0:
-            read_sum_signals[raf.read_name][1] += sum(deletions)
-    return read_sum_signals
-
-
-def print_indel_distribution(read_sum_signals: dict[str, list[int]]) -> None:
-    for readname, (sum_inss, sum_dels) in sorted(
-        read_sum_signals.items(), key=lambda x: x[1]
-    ):
-        print(f"{readname}: {sum_inss} insertions, {sum_dels} deletions")
+    return dict_unused_reads
 
 
 def process_consensus_container(
     samplename: str,
     crs_dict: dict[int, datatypes.CandidateRegion],
     read_cache: "read_cache_mod.ReadSequenceCache",
-    copy_number_tracks: Path,
     lamassemble_mat: Path | str | None,
     timeout: int,
     buffer_clipped_length: int,
@@ -2875,44 +2577,21 @@ def process_consensus_container(
     max_padding_size: int,
     threads: int = 1,
     tmp_dir_path: Path | str | None = None,
-    figures_dir: Path | None = None,
     verbose: bool = False,
-    densities_weight: float = 1.0,
-    max_intra_distance: float = -1.0,
-    cn_override: int | None = None,
-    max_copy_number_threshold: int = 4,
+    phasing_flank: int = 10000,
+    ref_fasta: pysam.FastaFile | None = None,
+    assembly_max_reads: int = 0,
+    heavy_container_bp: int = 0,
+    phasing_cache: dict | None = None,
+    read_selection_k: int = 0,
+    phasing_sites: str = "ava",
 ) -> tuple[
     dict[str, consensus_class.Consensus], dict[int, list[datatypes.SequenceObject]]
 ]:
     # alns: dict[crID:list[AlignedSegment]]
-    # compute max_copy_number from the intervals of the candidate regions and by querying the bgzipped and tabix indexed copy number tracks
-    regions_for_cn_query = [
-        (cr.chr, cr.referenceStart, cr.referenceEnd) for cr in crs_dict.values()
-    ]
     if verbose:
         for cr in crs_dict.values():
             print(f"CR region on ref: {cr.chr}:{cr.referenceStart}-{cr.referenceEnd}")
-    if cn_override is not None:
-        max_copy_number = cn_override
-        log.info(f"Using overridden copy number: {max_copy_number}")
-    else:
-        max_copy_number = max(
-            2,
-            copynumber_tracks.query_copynumber_from_regions(
-                bgzip_bed=copy_number_tracks, regions=regions_for_cn_query
-            ),
-        )  # 2 minimum clusters - maybe this is really bad, idk.
-        log.info(f"Maximum copy number for this container: {max_copy_number}")
-    if max_copy_number > max_copy_number_threshold:
-        # don't process this container. Too complex.
-        log.warning(
-            f"Maximum copy number {max_copy_number} exceeds threshold of {max_copy_number_threshold}. Skipping consensus building for this container."
-        )
-        # Unused-reads aggregation is currently disabled downstream
-        # (`crs_containers_to_consensus` does not propagate them), so we
-        # return empty dicts and avoid the previously broken per-readname
-        # BAM fetch that triggered for these high-CN regions.
-        return {}, {}
 
     # Fetch alignments and full read sequences for every CR via the
     # shared sliding cache. The cache deduplicates across CRs in the
@@ -2920,9 +2599,39 @@ def process_consensus_container(
     alns: dict[int, list[pysam.AlignedSegment]] = {}
     read_records: dict[str, SeqRecord] = {}
     for cr in crs_dict.values():
-        cr_alns, cr_seqs = read_cache.fetch_for_cr(cr)
+        with tool_timeouts.shielded():  # the cache outlives the container
+            cr_alns, cr_seqs = read_cache.fetch_for_cr(cr)
         alns[cr.crID] = cr_alns
         read_records.update(cr_seqs)
+    # --read-selection-factor: in a CR crowded with reads, only the reads
+    # crossing it (and one-sided ones) that reach farthest beyond it
+    if read_selection_k > 0:
+        for cr in list(crs_dict.values()):
+            keep, n = read_selection.select_reads(
+                alns[cr.crID],
+                cr.chr,
+                cr.referenceStart,
+                cr.referenceEnd,
+                read_selection_k,
+            )
+            if keep is None:
+                continue
+            alns[cr.crID] = [a for a in alns[cr.crID] if a.query_name in keep]
+            log.info(
+                f"read selection in CR {cr.crID}: kept {n['kept']} of {n['reads']} reads "
+                f"({n['crossing']} crossing, {n['one_sided']} one-sided, k={read_selection_k})"
+            )
+            if not keep:
+                log.warning(
+                    f"read selection: CR {cr.crID} dropped, none of its {n['reads']} "
+                    "reads crosses it"
+                )
+                del alns[cr.crID]
+                crs_dict = {i: c for i, c in crs_dict.items() if i != cr.crID}
+        if not crs_dict:
+            return {}, {}
+        kept_reads = {a.query_name for al in alns.values() for a in al}
+        read_records = {r: s for r, s in read_records.items() if r in kept_reads}
     if verbose:
         # print the qname and reference intervals of the alignments in alns for each alignment
         for crID, alnlist in alns.items():
@@ -2956,88 +2665,55 @@ def process_consensus_container(
         dict_alignments=alns, intervals=max_intervals, read_records=read_records
     )
     log.info(f"number of reads: {len(cutreads)}")
-    log.info(
-        f"summed trimmed reads bp: {sum(len(read.seq) for read in cutreads.values())}"
+    summed_bp = sum(len(read.seq) for read in cutreads.values())
+    log.info(f"summed trimmed reads bp: {summed_bp}")
+    # --heavy-container-bp: below the last escalation level, such a container
+    # mostly times out (lamassemble in repeats), so it goes there directly.
+    if heavy_container_bp > 0 and summed_bp >= heavy_container_bp:
+        tool_timeouts.skip_to_last(f"{summed_bp} bp of cut reads")
+    read_cap = (
+        AssemblyReadCap(
+            max_reads=assembly_max_reads,
+            spans=read_reference_spans(alns, list(crs_dict.values())),
+        )
+        if assembly_max_reads > 0
+        else None
     )
-
-    dict_summed_indels: dict[str, list[int]] = summed_indel_distribution(
-        alns=alns, crs=crs_dict
-    )
-    if verbose:
-        print_indel_distribution(dict_summed_indels)
 
     # =========================================== CONSENSUS BUILDING =========================================== #
 
-    res: dict[str, consensus_class.Consensus] | None = None
-    consensus_objects: dict[str, consensus_class.Consensus] = {}
-
-    res = consensus_while_clustering_with_kmeans(
-        samplename=samplename,
-        dict_summed_indels=dict_summed_indels,
-        lamassemble_mat=lamassemble_mat,
-        pool=cutreads,
-        candidate_regions=crs_dict,
-        max_k=max_copy_number,
-        variance_threshold=29.0,
-        distance_threshold=29.0,
-        threads=threads,
-        tmp_dir_path=tmp_dir_path,
-        timeout=timeout,
-        verbose=verbose,
-        consensus_method=consensus_method,
-    )
-    if not res:
-        res = consensus_while_clustering(
+    # One consensus per allele the read phasing finds (reference-SNV phasing,
+    # else all-vs-all, with --phasing-sites tiered); one consensus from all
+    # reads when it finds fewer than two alleles.
+    consensus_objects: dict[str, consensus_class.Consensus] = (
+        consensus_while_phasing(
             samplename=samplename,
-            lamassemble_mat=lamassemble_mat,
-            pool=cutreads,
+            alns=alns,
+            read_records=read_records,
+            cutreads=cutreads,
             candidate_regions=crs_dict,
-            partitions=max_copy_number,
-            timeout=timeout,
+            buffer_clipped_length=buffer_clipped_length,
+            lamassemble_mat=lamassemble_mat,
+            consensus_method=consensus_method,
+            phasing_flank=phasing_flank,
             threads=threads,
             tmp_dir_path=tmp_dir_path,
-            figures_dir=figures_dir,
+            timeout=timeout,
             verbose=verbose,
-            densities_weight=densities_weight,
-            max_intra_distance=max_intra_distance,
-            consensus_method=consensus_method,
+            read_cap=read_cap,
+            phasing_cache=phasing_cache,
+            phasing_sites=phasing_sites,
+            ref_fasta=ref_fasta,
         )
-    if res is not None:
-        consensus_objects.update(res)
-
-    # TODO: check if the number of clusters is satisfying the expected number of alleles
-    # via check_clustering_consensus_results
-    # if not, then re-run consensus_while_clustering_with_racon with a higher separation_threshold (relaxation)
+        or {}
+    )
     # =========================================== CONSENSUS BUILDING END =========================================== #
 
     if len(consensus_objects) == 0:
         log.warning(
             "No consensus objects could be built from the candidate regions. Returning empty consensus dict and all reads as unused reads."
         )
-        # parse unused reads to datatypes.SequenceObject
-        dict_unused_read_names: dict[int, set[str]] = {
-            cr.crID: {signal.readname for signal in cr.sv_signals}
-            for cr in crs_dict.values()
-        }
-        dict_unused_reads: dict[int, list[datatypes.SequenceObject]] = {
-            crID: [] for crID in dict_unused_read_names
-        }
-        for crID, readnames in dict_unused_read_names.items():
-            for readname in readnames:
-                read_seqRecord = cutreads[readname]
-                read_sequence_object = datatypes.SequenceObject(
-                    id=read_seqRecord.id,
-                    name=read_seqRecord.name,
-                    sequence=str(read_seqRecord.seq),
-                    description=read_seqRecord.description,
-                    qualities=(
-                        read_seqRecord.letter_annotations["phred_quality"]
-                        if "phred_quality" in read_seqRecord.letter_annotations
-                        else None
-                    ),
-                )
-                dict_unused_reads[crID].append(read_sequence_object)
-        return {}, dict_unused_reads
+        return {}, unused_signal_reads(crs_dict=crs_dict, cutreads=cutreads)
         # TODO: implement assembly for regions without representatives
 
     # ================================ ADDING UNUSED READS TO CONSENSUS OBJECTS ================================ #
@@ -3050,13 +2726,17 @@ def process_consensus_container(
         log.info(
             f"Trying to add {len(unused_reads)} unused reads to the consensus objects."
         )
-    pool_unused_reads = {readname: cutreads[readname] for readname in unused_reads}
+    # sorted(): this dict is written out as a FASTA in iteration order and the
+    # resulting alignment order is appended to
+    # Consensus.intervals_cutread_alignments, which is serialised into
+    # consensus_containers.txt and the consensus batch JSONL.  Iterating the readname set directly made that order depend
+    # on the process-local string hash seed.
+    pool_unused_reads = {
+        readname: cutreads[readname] for readname in sorted(unused_reads)
+    }
     add_unaligned_reads_to_consensuses_inplace(
         pool=pool_unused_reads,
-        samplename=samplename,
         consensus_objects=consensus_objects,
-        min_bnd_size=100,
-        min_indel_size=12,
     )
     if verbose:
         # again, find the unused reads
@@ -3064,20 +2744,10 @@ def process_consensus_container(
         for consensus in consensus_objects.values():
             unused_reads -= consensus.get_used_readnames()
         log.info(
-            f"{len(unused_reads)} reads could not be added to the consensus objects:\n{'\n'.join(list(unused_reads))}"
+            f"{len(unused_reads)} reads could not be added to the consensus objects:\n{'\n'.join(sorted(unused_reads))}"
         )
 
     # ================================ ADDING UNUSED READS TO CONSENSUS OBJECTS END ================================ #
-    # add original SV singals (ExtendedSVsignal) to the consensus
-    # each consensus has a list of reconstructible reads
-    # each reconstructible read has a member alignment
-    # this alignment has a member readname and function aug_name() that returns the augmented readname
-    # use the augmented readname to get the signals from the cr
-
-    # for consensus in consensus_objects.values():
-    #     _readnames = [x.read_name for x in consensus.cut_read_alignment_signals]
-    #     signals = [signal for cr in crs_dict.values() for signal in cr.sv_signals if signal.readname in _readnames]
-    #     consensus.original_signals = signals
     set_unused_readnames = set(cutreads.keys())
     for consensus in consensus_objects.values():
         set_unused_readnames -= consensus.get_used_readnames()
@@ -3086,7 +2756,7 @@ def process_consensus_container(
     )
 
     unused_seqobjects: dict[str, datatypes.SequenceObject] = {}
-    for readname in set_unused_readnames:
+    for readname in sorted(set_unused_readnames):
         read_seqRecord = cutreads[readname]
         unused_seqobjects[readname] = datatypes.SequenceObject(
             id=read_seqRecord.id,
@@ -3109,12 +2779,15 @@ def process_consensus_container(
                 dict_unused_reads[crID].append(seqobject)
 
     # add padding to the consensus objects
+    anchoring = read_anchoring(alns=alns, cutreads=cutreads, read_records=read_records)
     for consensus in consensus_objects.values():
         consensus.consensus_padding = create_padding_for_consensus(
             consensus_object=consensus,
             cutreads=cutreads,
             read_records=read_records,
             max_padding_size=max_padding_size,
+            anchoring=anchoring,
+            tmp_dir_path=tmp_dir_path,
         )
 
     # for each consensus, create a dict
@@ -3160,28 +2833,87 @@ def _load_crIDs_from_batch_tsv(batch_tsv: Path, batch_id: int) -> list[int]:
     raise ValueError(f"Batch id {batch_id} not found in {batch_tsv}.")
 
 
+#: (threads, timeout in seconds) of the levels a container is processed at:
+#: most containers finish within seconds at the first level, a container in
+#: which a tool timed out goes up one level.
+DEFAULT_ESCALATION: tuple[tuple[int, int], ...] = ((1, 20), (4, 60), (12, 120))
+
+
+def parse_escalation(text: str) -> list[tuple[int, int]]:
+    """'1:20,4:60,12:120' -> [(1, 20), (4, 60), (12, 120)]"""
+    try:
+        levels = [
+            (int(t), int(sec))
+            for t, sec in (level.split(":") for level in text.split(","))
+        ]
+    except ValueError as e:
+        raise ValueError(
+            f"escalation '{text}' is not a list of THREADS:SECONDS levels"
+        ) from e
+    if any(t < 1 or sec < 1 for t, sec in levels):
+        raise ValueError(f"escalation '{text}': threads and seconds must be >= 1")
+    return levels
+
+
+def parse_escalation_bp(text: str) -> tuple[int, ...]:
+    """'100000,300000' -> (100000, 300000); '0' or '': no size rule."""
+    text = str(text).strip()
+    if text in ("", "0"):
+        return ()
+    try:
+        bps = tuple(int(x) for x in text.split(","))
+    except ValueError as e:
+        raise ValueError(f"escalation bp '{text}' is not a list of integers") from e
+    if any(b <= 0 for b in bps) or list(bps) != sorted(bps):
+        raise ValueError(f"escalation bp '{text}' must be positive and ascending")
+    return bps
+
+
+def available_cpus() -> int:
+    """CPUs this process may run on (its affinity, e.g. a SLURM allocation)."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:  # not Linux
+        return os.cpu_count() or 1
+
+
+def container_attempts(
+    escalation: Sequence[tuple[int, int]], max_threads: int = 0
+) -> list[tuple[int, int]]:
+    """(threads, timeout) of each attempt at a container: the escalation
+    levels, their threads capped at `max_threads` (0: no cap) and at the CPUs
+    this process may use."""
+    cap = available_cpus()
+    if max_threads > 0:
+        cap = min(cap, max_threads)
+    return [(min(t, cap), sec) for t, sec in escalation]
+
+
 def crs_containers_to_consensus(
     samplename: str,
     input: Path,
-    copy_number_tracks: Path,
     output: Path,
     lamassemble_mat: Path | str | None,
     path_alignments: Path,
     threads: int,
     buffer_clipped_sequence: int,
-    timeout: int,
     consensus_method: str,
     reference: Path,
+    escalation: Sequence[tuple[int, int]] = DEFAULT_ESCALATION,
     crIDs: list[int] | None = None,
     tmp_dir_path: Path | str | None = None,
-    figures_dir: Path | None = None,
     verbose: bool = False,
-    densities_weight: float = 1.0,
-    max_intra_distance: float = -1.0,
     fasta_debug_path: Path | None = None,
-    cn_override: int | None = None,
     max_padding_size: int = 30000,
-    max_copy_number_threshold: int = 4,
+    phasing_flank: int = 10000,
+    assembly_max_reads: int = 30,
+    heavy_container_bp: int = 0,
+    container_time_limit: float = 0,
+    read_selection_k: int = 0,
+    phasing_sites: str = "tiered",
+    max_assembly_bp: int = 0,
+    lamassemble_max_initial_matches: Sequence[int] = (10, LAMASSEMBLE_MAX_INITIAL_MATCHES),
+    escalation_bp: Sequence[int] = (100_000, 300_000),
 ) -> None:
     """Batch driver: process a list of containers and stream JSONL results.
 
@@ -3192,6 +2924,27 @@ def crs_containers_to_consensus(
     of JSON (a serialised :class:`consensus_class.CrsContainerResult`)
     that is written incrementally to ``output``; nothing accumulates in
     memory.
+
+    Each container is processed at the first level of `escalation`
+    (threads, timeout of each external tool call). If a tool timed out in it
+    (the phasing or spectral all-vs-all, lamassemble), it is abandoned right
+    away and processed again at the next level, until one finishes or the
+    last level, the hard ceiling, is reached; there the tools' own fallbacks
+    run and the degraded result is kept. `threads` caps the
+    threads of every level (0: the CPUs this process may use). A container
+    with at least `heavy_container_bp` bp of cut reads (0: off) starts at the
+    last level. A phasing that finished is reused at the next level.
+    A container unfinished after `container_time_limit` seconds of wall clock
+    over all its levels (0: off) is dropped: its result is empty.
+    A CR with more than `read_selection_k` reads (0: off) is assembled from its
+    best-anchored reads only (read_selection.select_reads).
+    A container about to assemble more than `max_assembly_bp` bp of reads in
+    one assembly (0: off) is dropped before that assembly starts: the same
+    decision on every machine and at every load, unlike the time limit.
+    `lamassemble_max_initial_matches`: lamassemble's -m values (see
+    `max_initial_matches`).
+    An assembly of more than `escalation_bp[i]` bp starts at level i + 2
+    (tool_timeouts.require_level) instead of timing out at a lower one first.
     """
     if lamassemble_mat is not None and not Path(lamassemble_mat).exists():
         raise FileNotFoundError(
@@ -3207,8 +2960,23 @@ def crs_containers_to_consensus(
         raise NotADirectoryError(
             f"Output directory {output.parent} is not a directory."
         )
-    if threads <= 0:
-        raise ValueError("threads must be greater than 0.")
+    if threads < 0:
+        raise ValueError("threads must not be negative.")
+    if not escalation:
+        raise ValueError("escalation needs at least one level.")
+    attempts = container_attempts(escalation, threads)
+    log.info(
+        "escalation levels (threads, timeout s): "
+        + ", ".join(f"({t}, {sec})" for t, sec in attempts)
+    )
+    log.info(
+        f"container time limit: {container_time_limit:g} s; assembly size limit: "
+        f"{max_assembly_bp} bp; lamassemble -m: "
+        + ",".join(map(str, lamassemble_max_initial_matches))
+        + "; assemblies start at the next levels above (bp): "
+        + (",".join(map(str, escalation_bp)) or "-")
+        + " (0: no limit)"
+    )
     if crIDs is not None:
         if not isinstance(crIDs, list):
             raise TypeError("crIDs must be a list of integers.")
@@ -3254,6 +3022,12 @@ def crs_containers_to_consensus(
     )
     cache = read_cache_mod.ReadSequenceCache(path_alignments=path_alignments)
     n_written = 0
+    n_escalated = 0  # containers processed again after a tool timeout
+    n_unresolved = 0  # of them, still timed out at the last level
+    n_heavy = 0  # containers sent straight to the last level (heavy_container_bp)
+    n_time_limited = 0  # containers dropped at container_time_limit
+    n_too_large = 0  # containers dropped at max_assembly_bp
+    n_sized = 0  # containers started above level 1 by escalation_bp
     try:
         with open(output, "w") as out_f:
             for idx, (rep_crID, container) in enumerate(sorted_containers):
@@ -3261,25 +3035,113 @@ def crs_containers_to_consensus(
                     f"PROGRESS [{idx + 1}/{n_containers}] Processing container (representative crID {rep_crID})."
                 )
                 crs_dict = {cr.crID: cr for cr in container["crs"]}
-                consensuses, _unused = process_consensus_container(
-                    samplename=samplename,
-                    crs_dict=crs_dict,
-                    read_cache=cache,
-                    tmp_dir_path=tmp_dir_path,
-                    copy_number_tracks=copy_number_tracks,
-                    threads=1,
-                    buffer_clipped_length=buffer_clipped_sequence,
-                    lamassemble_mat=lamassemble_mat,
-                    timeout=timeout,
-                    figures_dir=figures_dir,
-                    verbose=verbose,
-                    densities_weight=densities_weight,
-                    max_intra_distance=max_intra_distance,
-                    cn_override=cn_override,
-                    consensus_method=consensus_method,
-                    max_padding_size=max_padding_size,
-                    max_copy_number_threshold=max_copy_number_threshold,
-                )
+                phasing_cache: dict = {}
+                container_start = time.monotonic()
+                attempt = 0
+                try:
+                    with (
+                        tool_timeouts.time_limit(container_time_limit),
+                        tool_timeouts.assembly_size_limit(max_assembly_bp),
+                        max_initial_matches(lamassemble_max_initial_matches),
+                    ):
+                        while True:
+                            attempt_threads, attempt_timeout = attempts[attempt]
+                            # below the last level, a container is abandoned at its first
+                            # timeout instead of finishing a degraded result first
+                            last_level = attempt + 1 == len(attempts)
+                            heavy = False
+                            sized_level = None  # --escalation-bp: the level to go to
+                            try:
+                                with (
+                                    tool_timeouts.at_level(
+                                        attempt, len(attempts), escalation_bp
+                                    ),
+                                    tool_timeouts.watch(
+                                        escalate=not last_level
+                                    ) as timed_out,
+                                ):
+                                    consensuses, _unused = process_consensus_container(
+                                        samplename=samplename,
+                                        crs_dict=crs_dict,
+                                        read_cache=cache,
+                                        tmp_dir_path=tmp_dir_path,
+                                        threads=attempt_threads,
+                                        buffer_clipped_length=buffer_clipped_sequence,
+                                        lamassemble_mat=lamassemble_mat,
+                                        timeout=attempt_timeout,
+                                        verbose=verbose,
+                                        consensus_method=consensus_method,
+                                        max_padding_size=max_padding_size,
+                                        phasing_flank=phasing_flank,
+                                        ref_fasta=_ref_fasta,
+                                        assembly_max_reads=assembly_max_reads,
+                                        heavy_container_bp=heavy_container_bp,
+                                        phasing_cache=phasing_cache,
+                                        read_selection_k=read_selection_k,
+                                        phasing_sites=phasing_sites,
+                                    )
+                            except tool_timeouts.EscalateToLast:
+                                heavy = True
+                            except tool_timeouts.EscalateTo as e:
+                                sized_level = e.level
+                            except tool_timeouts.Escalate:
+                                pass
+                            if not timed_out:
+                                break
+                            tools = ", ".join(sorted(set(timed_out)))
+                            if sized_level is not None:
+                                if attempt == 0:
+                                    n_sized += 1
+                                attempt = sized_level
+                                log.info(
+                                    f"Container {rep_crID}: {tools}; straight to level "
+                                    f"{attempt + 1} ({attempts[attempt][0]} thread(s), "
+                                    f"{attempts[attempt][1]} s)."
+                                )
+                                continue
+                            if heavy:
+                                n_heavy += 1
+                                attempt = len(attempts) - 1
+                                log.info(
+                                    f"Container {rep_crID}: heavy ({tools}); straight to "
+                                    f"the last level ({attempts[attempt][0]} thread(s), "
+                                    f"{attempts[attempt][1]} s)."
+                                )
+                                continue
+                            if attempt == 0:
+                                n_escalated += 1
+                            if last_level:
+                                n_unresolved += 1
+                                log.warning(
+                                    f"Container {rep_crID}: {tools} timed out at the last "
+                                    f"level ({attempt_threads} thread(s), {attempt_timeout} s); "
+                                    "keeping its degraded result."
+                                )
+                                break
+                            next_threads, next_timeout = attempts[attempt + 1]
+                            log.warning(
+                                f"Container {rep_crID}: {tools} timed out "
+                                f"({attempt_threads} thread(s), {attempt_timeout} s); "
+                                f"escalating to {next_threads} thread(s), "
+                                f"{next_timeout} s."
+                            )
+                            attempt += 1
+                except tool_timeouts.ContainerTimeLimit:
+                    n_time_limited += 1
+                    consensuses = {}
+                    log.warning(
+                        f"Container {rep_crID}: dropped at the container time limit "
+                        f"of {container_time_limit:g} s "
+                        f"({time.monotonic() - container_start:.0f} s, level "
+                        f"{attempt + 1} of {len(attempts)})."
+                    )
+                except tool_timeouts.AssemblyTooLarge as e:
+                    n_too_large += 1
+                    consensuses = {}
+                    log.warning(
+                        f"Container {rep_crID}: dropped at --max-assembly-bp: {e} "
+                        f"({time.monotonic() - container_start:.0f} s)."
+                    )
 
                 # Validate consensuses immediately so the offending container
                 # is identified in the log if validation fails.
@@ -3357,15 +3219,23 @@ def crs_containers_to_consensus(
         f"{cache.cache_misses_reads} new reads loaded, "
         f"{cache.cache_hits_reads} reused from cache."
     )
+    log.info(
+        f"{n_escalated} container(s) escalated after a tool timeout; "
+        f"{n_unresolved} of them timed out at the last level too; "
+        f"{n_heavy} heavy container(s) started at the last level; "
+        f"{n_sized} container(s) moved up a level by their assembly size; "
+        f"{n_time_limited} container(s) dropped at the container time limit; "
+        f"{n_too_large} container(s) dropped at the assembly size limit."
+    )
     log.info("done")
 
 
 def run_consensus_script(args, **kwargs):
-    if args.consensus_method == "lamassemble" and args.lamassemble_mat is None:
+    if args.consensus_method in LAMASSEMBLE_METHODS and args.lamassemble_mat is None:
         raise ValueError(
-            "--lamassemble-mat is required when --consensus-method is 'lamassemble'."
+            f"--lamassemble-mat is required when --consensus-method is '{args.consensus_method}'."
         )
-    if args.consensus_method == "lamassemble":
+    if args.consensus_method in LAMASSEMBLE_METHODS:
         require_avx2_for_lamassemble()
     crIDs = args.crIDs
     if getattr(args, "batch_tsv", None) is not None:
@@ -3379,25 +3249,52 @@ def run_consensus_script(args, **kwargs):
         samplename=args.samplename,
         input=args.input,
         path_alignments=args.alignments,
-        copy_number_tracks=args.copy_number_tracks,
         output=args.output,
         lamassemble_mat=args.lamassemble_mat,
         reference=args.reference,
         threads=args.threads,
         crIDs=crIDs,
         buffer_clipped_sequence=args.buffer_clipped_sequence,
-        timeout=args.timeout,
+        escalation=parse_escalation(args.escalation),
         tmp_dir_path=args.tmp_dir_path,
-        figures_dir=Path(args.figures_dir) if args.figures_dir else None,
         verbose=args.verbose,
-        densities_weight=args.densities_weight,
-        max_intra_distance=args.max_intra_distance,
         fasta_debug_path=args.fasta_debug_path,
-        cn_override=args.cn_override,
         consensus_method=args.consensus_method,
         max_padding_size=args.max_padding_size,
-        max_copy_number_threshold=args.max_copy_number,
+        phasing_flank=args.phasing_flank,
+        assembly_max_reads=args.assembly_max_reads,
+        heavy_container_bp=args.heavy_container_bp,
+        container_time_limit=args.container_time_limit,
+        read_selection_k=read_selection_k_from_args(args),
+        phasing_sites=args.phasing_sites,
+        max_assembly_bp=args.max_assembly_bp,
+        lamassemble_max_initial_matches=parse_max_initial_matches(
+            args.lamassemble_max_initial_matches
+        ),
+        escalation_bp=parse_escalation_bp(args.escalation_bp),
     )
+
+
+def read_selection_k_from_args(args) -> int:
+    """k of --read-selection-factor: the factor x the median depth, from
+    --median-depth-file (written once per sample by the workflow), else
+    computed from the containers database (--input)."""
+    if args.read_selection_factor <= 0:
+        return 0
+    if args.median_depth_file is not None:
+        depth = float(Path(args.median_depth_file).read_text().strip())
+    else:
+        from ..candidateregions.container_depth import median_container_depth
+
+        depth = median_container_depth(Path(args.input))
+    if depth <= 0:
+        log.warning("read selection: no median depth, all reads are used")
+        return 0
+    k = max(1, round(args.read_selection_factor * depth))
+    log.info(
+        f"read selection: k = {k} ({args.read_selection_factor} x median depth {depth:g})"
+    )
+    return k
 
 
 # =============================================================================
@@ -3430,13 +3327,6 @@ def get_consensus_parser(
         help="Path to the alignments file.",
     )
     parser.add_argument(
-        "-cn",
-        "--copy-number-tracks",
-        type=Path,
-        required=True,
-        help="Path to the copy number track file in bgzipped and indexed bed format.",
-    )
-    parser.add_argument(
         "-o",
         "--output",
         type=Path,
@@ -3455,17 +3345,24 @@ def get_consensus_parser(
         type=Path,
         required=False,
         default=None,
-        help="Path to the lamassemble mat file. Required when --consensus-method is 'lamassemble'.",
+        help="Path to the lamassemble mat file. Required when --consensus-method is a lamassemble method (the default).",
     )
     parser.add_argument(
         "--consensus-method",
         type=str,
-        choices=["lamassemble", "racon"],
-        default="lamassemble",
-        help="Method used for consensus assembly: 'lamassemble' (default) or 'racon'.",
+        choices=list(CONSENSUS_METHODS),
+        default=DEFAULT_CONSENSUS_METHOD,
+        help="Method used for consensus assembly: 'lamassemble-onestrand' "
+        "(default; reads oriented first, LAST aligns one strand), 'lamassemble' "
+        "(LAST aligns both strands, as the lamassemble command) or 'racon'.",
     )
     parser.add_argument(
-        "-t", "--threads", type=int, default=1, help="Number of threads to use."
+        "-t",
+        "--threads",
+        type=int,
+        default=0,
+        help="Hard ceiling on the threads of any --escalation level (default: 0, the "
+        "CPUs this process may use).",
     )
     parser.add_argument(
         "-c",
@@ -3492,22 +3389,91 @@ def get_consensus_parser(
         help="Integer id of the batch in --batch-tsv to process.",
     )
     parser.add_argument(
-        "--cn-override",
+        "--phasing-flank",
         type=int,
-        required=False,
-        default=None,
-        help="Instead of using the copy number from the estimation track, this fixed value is used.",
+        default=10000,
+        help="Flank (bp) around the candidate regions to which reads are cut for "
+        "the read phasing (default: 10000).",
     )
     parser.add_argument(
-        "--max-copy-number",
+        "--phasing-sites",
+        choices=("ava", "reference", "tiered"),
+        default="tiered",
+        help="Where the read phasing takes its SNV and SV sites from. 'ava': the reads' all-vs-all alignments. 'reference' "
+        "(ablation): the reads' alignments to the reference; the rest of the phasing is "
+        "the same. 'tiered' (default): the reference sites first, kept when they give two balanced, "
+        "self-consistent alleles; the all-vs-all alignments for the rest.",
+    )
+    parser.add_argument(
+        "--assembly-max-reads",
         type=int,
-        required=False,
-        default=4,
-        help="Maximum estimated copy number of a candidate-region container for which a "
-        "consensus is still attempted (default: 4). Containers exceeding this are skipped as "
-        "too complex, producing no consensus (and therefore no SV calls) for that region. "
-        "Raise (e.g. 6-8) to recover SVs in higher-copy/complex tandem-repeat regions at the "
-        "cost of runtime and potential noise.",
+        default=30,
+        help="Assemble each allele from at most about this many reads over every "
+        "100 bp of the reference (reads covering more of it first; all reads are "
+        "still aligned to the consensus). Bounds lamassemble, whose time grows with "
+        "the square of the read count; 0: all reads (default: 30).",
+    )
+    parser.add_argument(
+        "--heavy-container-bp",
+        type=int,
+        default=0,
+        help="A container with at least this many bp of cut reads starts at the last "
+        "--escalation level instead of timing out below it (default: 0, off).",
+    )
+    parser.add_argument(
+        "--container-time-limit",
+        type=float,
+        default=0,
+        help="Drop a container still unfinished after this many seconds of wall "
+        "clock over all --escalation levels; 0: no limit (default: 0). "
+        "The limit is wall clock, so its effect depends on the machine and its load; "
+        "--lamassemble-max-initial-matches 10,50 and --assembly-max-reads bound the "
+        "cost of the heavy containers without it, and --max-assembly-bp drops them "
+        "deterministically.",
+    )
+    parser.add_argument(
+        "--max-assembly-bp",
+        type=int,
+        default=0,
+        help="Drop a container before it assembles more than this many bp of reads "
+        "in one assembly (after --assembly-max-reads); 0: no limit (default: 0). "
+        "lamassemble's time grows with the square of its input, so this bounds a "
+        "container's cost like --container-time-limit, but the same on every machine "
+        "and at every load.",
+    )
+    parser.add_argument(
+        "--lamassemble-max-initial-matches",
+        default="10,50",
+        help="LAST -m (max initial matches per query position) of lamassemble's "
+        "all-vs-all alignment; comma-separated values are tried in turn, each only "
+        "when the previous one left reads unlinked, e.g. '10,50': in satellite arrays "
+        "-m 50 makes LAST many times slower than -m 10, while short tandem repeats "
+        "need 50 (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--tmp-dir",
+        default=None,
+        help="Directory for this process' temporary files (lamassemble, minimap2 and "
+        "phasing inputs): each process works in its own new subdirectory of it, "
+        "removed at the end (default: $TMPDIR or the system default). On a cluster use "
+        "node-local storage, e.g. /tmp inside a SLURM job: on a shared file system "
+        "the many small temporary files can make the consensus wait on I/O most of "
+        "the time.",
+    )
+    parser.add_argument(
+        "--read-selection-factor",
+        type=float,
+        default=3,
+        help="In a CR with more than k = this x the median depth reads, assemble "
+        "only the k reads crossing it that reach farthest beyond it, filled up with "
+        "reads anchored on one side; drop such a CR without a crossing read; "
+        "0: all reads (default: 3).",
+    )
+    parser.add_argument(
+        "--median-depth-file",
+        default=None,
+        help="File holding the sample's median depth (for --read-selection-factor); "
+        "without it, the median is computed from the containers database (-i).",
     )
     parser.add_argument(
         "--buffer-clipped-sequence",
@@ -3517,10 +3483,20 @@ def get_consensus_parser(
         help="If parts of reads are clipped, then a maximum of this number of bases are kept to cut the read. This should never be larger than --min-cr-size in the 'svirlpool run' command.",
     )
     parser.add_argument(
-        "--timeout",
-        type=int,
-        default=240,
-        help="Timeout for all vs all alignment and consensus generation. Default is 240 (seconds)",
+        "--escalation",
+        default=",".join(f"{t}:{sec}" for t, sec in DEFAULT_ESCALATION),
+        help="THREADS:SECONDS levels a container is processed at: at the first level "
+        "first; if the all-vs-all alignment or the assembly timed out, again at the "
+        "next level, up to the last one (then the degraded result is kept). Threads "
+        "are capped at --threads. Default: %(default)s.",
+    )
+    parser.add_argument(
+        "--escalation-bp",
+        default="100000,300000",
+        help="An assembly of more bp of reads than the i-th of these comma-separated "
+        "values starts at --escalation level i + 2 instead of timing out at a lower level "
+        "first (the input bp predicts a timeout at the first level almost perfectly); "
+        "0: no size rule (default: %(default)s).",
     )
     parser.add_argument(
         "--tmp-dir-path",
@@ -3550,34 +3526,10 @@ def get_consensus_parser(
         help="Set the logging level (default: INFO).",
     )
     parser.add_argument(
-        "--figures-dir",
-        type=Path,
-        required=False,
-        default=None,
-        help="Directory to write diagnostic figures (AVA alignments, importance densities, size similarity, etc.) per candidate-region cluster. Created if it does not exist.",
-    )
-    parser.add_argument(
         "--verbose",
         action="store_true",
         default=False,
         help="prints the alignments in each clustering iteration to the terminal.",
-    )
-    parser.add_argument(
-        "--densities-weight",
-        type=float,
-        default=0.0,
-        help="Scaling factor for importance density weights in the pairwise similarity matrix. "
-        "0.0: densities have no effect (plain signal counts); "
-        ">0.0: density influence amplified. Default is 0.0.",
-    )
-    parser.add_argument(
-        "--max-intra-distance",
-        type=float,
-        default=-1.0,
-        help="Hard upper bound on how much intra-cluster distance is tolerated. "
-        "When set to a value > 0, any pair of reads whose signal-only distance exceeds "
-        "this threshold will not be in the same cluster. "
-        "-1.0 disables the threshold. Default is -1.0.",
     )
     parser.add_argument(
         "--fasta-debug-path",
@@ -3797,7 +3749,11 @@ def _configure_diagnostic_logger(log_level: int, diag_logfile: str | None) -> No
     diag_log.addHandler(stderr_handler)
 
     if diag_logfile:
-        diag_file_handler = _FlushingFileHandler(diag_logfile, mode="w")
+        # Append, never truncate: the workflow also pipes stdout/stderr through
+        # `tee -a` into this same file so that shell-level death messages land
+        # here. A truncating handler would write from offset 0 and overwrite
+        # what tee appended, destroying exactly the evidence we want.
+        diag_file_handler = _FlushingFileHandler(diag_logfile, mode="a")
         diag_file_handler.setLevel(log_level)
         diag_file_handler.setFormatter(formatter)
         diag_log.addHandler(diag_file_handler)
@@ -3806,6 +3762,29 @@ def _configure_diagnostic_logger(log_level: int, diag_logfile: str | None) -> No
 # =============================================================================
 # MAIN ENTRY POINT
 # =============================================================================
+
+
+@contextmanager
+def private_tmp_dir(base: str | Path | None) -> Iterator[Path]:
+    """Every temporary file of this process and of the tools it starts in a new
+    directory under `base` (None: $TMPDIR or the system default), removed at the
+    end. One directory per process, never shared: on cephfs, consensus
+    processes creating and removing their temporary files in one directory
+    spent most of their wall clock waiting (82621f3:experiments/time_limit/README.md,
+    section 6.1)."""
+    path = tempfile.mkdtemp(prefix="svirlpool-consensus.", dir=base)
+    outer_tempdir, outer_env = tempfile.tempdir, os.environ.get("TMPDIR")
+    tempfile.tempdir = path
+    os.environ["TMPDIR"] = path
+    try:
+        yield Path(path)
+    finally:
+        tempfile.tempdir = outer_tempdir
+        if outer_env is None:
+            os.environ.pop("TMPDIR", None)
+        else:
+            os.environ["TMPDIR"] = outer_env
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def main():
@@ -3847,7 +3826,9 @@ def main():
     log.info("Starting consensus generation with log level %s", args.log_level)
     diag_log.info("Starting consensus generation with log level %s", args.log_level)
     try:
-        run_consensus_script(args)
+        with private_tmp_dir(args.tmp_dir) as tmp:
+            log.info(f"temporary files in {tmp}")
+            run_consensus_script(args)
     finally:
         mem_monitor_stop.set()
     log.info("Consensus generation completed")
